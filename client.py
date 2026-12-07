@@ -3124,11 +3124,18 @@ def _attn_legacy(q, k, v):
         if not gqa or _is_oom(exc): raise
         return _attn_sdpa_expanded(q, k, v)
 
+def _attn_metal_flash(q, k, v):
+    """Fused Metal flash attention (crowd_flash); SDPA when it does not apply."""
+    import crowd_flash
+    o = crowd_flash.attention(q, k, v)
+    return o if o is not None else _attn_sdpa(q, k, v)
+
 _ATTN_KERNELS = {
     "sdpa": _attn_sdpa, "sdpa_expanded": _attn_sdpa_expanded, "chunked": _attn_chunked,
     "sdpa_host": _attn_sdpa_host, "mx250": _attn_mx250, "legacy": _attn_legacy,
+    "metal_flash": _attn_metal_flash,
 }
-_ATTN_FORCEABLE = ("sdpa", "sdpa_expanded", "chunked")
+_ATTN_FORCEABLE = ("sdpa", "sdpa_expanded", "chunked", "metal_flash")
 _ATTN_CHOICE = {}    # (device.type, device.index) -> kernel name
 _ATTN_REPORT = {}    # same key -> what _select_attention measured, for logs and the bench
 
@@ -3267,8 +3274,20 @@ class GroupedQueryAttention(nn.Module):
         k = self.wk(x).view(B, T, self.nkv, HEAD_DIM).transpose(1, 2)
         v = self.wv(x).view(B, T, self.nkv, HEAD_DIM).transpose(1, 2)
         ct, st = cos[:, :, :T, :], sin[:, :, :T, :]
-        q = q * ct + rotate_half(q) * st
-        k = k * ct + rotate_half(k) * st
+        fused = None
+        # The fused RoPE is a custom autograd Function: inside a compiled block it would
+        # break the graph, so eager gets it and compiled blocks use the plain ops.
+        if q.device.type == 'mps' and not _torch_is_compiling():
+            try:
+                import crowd_flash
+                fq, fk = crowd_flash.rope(q, ct, st), crowd_flash.rope(k, ct, st)
+                if fq is not None and fk is not None: fused = (fq, fk)
+            except Exception as exc:
+                log.debug(f"fused rope unavailable: {exc}")
+        if fused is not None: q, k = fused
+        else:
+            q = q * ct + rotate_half(q) * st
+            k = k * ct + rotate_half(k) * st
         if q.dtype != v.dtype or k.dtype != v.dtype: q, k = q.to(v.dtype), k.to(v.dtype)
         name = _attention_kernel(q.device)
         if _torch_is_compiling():
