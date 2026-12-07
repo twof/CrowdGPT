@@ -19,6 +19,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -27,6 +28,10 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 import client  # noqa: E402
+
+# A tiny model for CI: the real 658M one takes minutes per step and 12+ GB on CPU.
+SMOKE = dict(DIM=128, N_HEADS=4, N_KV_HEADS=2, HEAD_DIM=32, MLP_HIDDEN=256,
+             VOCAB_SIZE=256, MAX_SEQ_LEN=64, N_LAYERS=2, LOSS_CHUNK=64)
 
 LOSS_RTOL = 1e-5
 GRAD_RTOL = 1e-4
@@ -127,8 +132,15 @@ def main(argv=None) -> int:
     ap.add_argument("--batch", type=int, default=2)
     ap.add_argument("--seeds", type=int, default=2)
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
+    ap.add_argument("--smoke", action="store_true",
+                    help="a tiny model (CI): real code path, small dimensions")
     args = ap.parse_args(argv)
-    report = audit(args)
+    if args.smoke:
+        args.seq = min(args.seq, 64); args.batch = 1
+        with mock.patch.multiple(client, **SMOKE):
+            report = audit(args)
+    else:
+        report = audit(args)
     if args.json:
         print(json.dumps(report, indent=2))
     else:

@@ -99,3 +99,28 @@ jobs:
 
       - name: Unit tests
         run: python -m unittest discover -s tests -v
+
+  numerical-audit:
+    # Compilation is always on, so the compiled path must compute the same
+    # numbers as eager. The runners have no Apple GPU: this audits the compile
+    # mechanism on a tiny CPU model, not the MPS numerics (that is a manual Mac run).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # Same filter as docker/install-deps.sh: torch comes from the CPU index.
+      - name: Install the client's dependencies (CPU torch)
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          grep -Ev '^\s*(torch|torchvision|torchaudio|torch-directml|pywebview)(\s*[<>=!~].*)?$' \
+              requirements.txt > "$RUNNER_TEMP/requirements.ci.txt"
+          pip install -r "$RUNNER_TEMP/requirements.ci.txt"
+
+      - name: Compiled path matches eager (loss and every gradient)
+        run: python tools/numerical_audit.py --device cpu --seeds 1 --smoke
