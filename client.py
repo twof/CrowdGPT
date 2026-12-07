@@ -3059,8 +3059,29 @@ class GroupedQueryAttention(nn.Module):
         k = self.wk(x).view(B, T, self.nkv, HEAD_DIM).transpose(1, 2)
         v = self.wv(x).view(B, T, self.nkv, HEAD_DIM).transpose(1, 2)
         ct, st = cos[:, :, :T, :], sin[:, :, :T, :]
-        q = q * ct + rotate_half(q) * st
-        k = k * ct + rotate_half(k) * st
+        fused = None
+        if q.device.type == 'mps':
+            try:
+                import crowd_flash
+                fq, fk = crowd_flash.rope(q, ct, st), crowd_flash.rope(k, ct, st)
+                if fq is not None and fk is not None: fused = (fq, fk)
+            except Exception as exc:
+                log.debug(f"fused rope unavailable: {exc}")
+        if fused is not None: q, k = fused
+        else:
+            q = q * ct + rotate_half(q) * st
+            k = k * ct + rotate_half(k) * st
+
+        # Fused Metal flash attention on MPS (crowd_flash): returns None whenever it
+        # does not apply, so every other case keeps the SDPA path below unchanged.
+        if q.device.type == 'mps':
+            try:
+                import crowd_flash
+                fm = crowd_flash.attention(q, k, v)
+            except Exception as exc:
+                log.debug(f"flash metal unavailable: {exc}"); fm = None
+            if fm is not None:
+                return self.wo(fm.view(B, T, C))
 
         def _expand_kv(t):
             if t.size(1) == self.nh: return t
