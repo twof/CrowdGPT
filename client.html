@@ -1747,6 +1747,7 @@ const labState={idle:'',idle_wait:'Waiting for an idle window',queued:'Waiting f
  draining:'Waiting for upload',setup:'Checking GPU, FLA and Triton…',download:'Checking model and sample…',
  offer:'Waiting for your choice',installing:'Setting up a separate SENECA environment…',torch_only:'Continuing with Torch',
  no_runtime:'No compatible GPU setup. Check your driver, BF16 support and disk space.',
+ encode_failed:'Could not encode the Async update. Nothing was uploaded for this block. Check run.log.',
  profile_failed:'GPU profile failed. Try Optimize or check your VRAM limit.',
  block_failed:'The Async block failed before upload. Check the latest SENECA run.log for details.',
  session:'Preparing Async',finishing:'Stopping after this block',paused:'Stopped at a block boundary. Reopen Async to continue.',
@@ -1821,7 +1822,7 @@ function labOptions(){
     'Train a test model without waiting for a partner. A second GPU checks each update separately.';
   $('lab-consent-label').hidden=$('lab-data').hidden=local;
   $('lab-sharing').textContent='Send SENECA my BF16 profile and updates (3 × 40 microsteps).';
-  $('lab-data').textContent='Participants can download verified updates and checkpoints. Diagnostics stay local. Per session, allow 14 GiB free, up to 340 MB up and 11.3 GB down plus setup and retries.';
+  $('lab-data').textContent='Participants can download verified updates and checkpoints. Diagnostics stay local. Per session, allow 14 GiB free disk space, up to 340 MB up and 11.3 GB down plus setup and retries. A precision retry needs about 12 GiB free system RAM.';
   if(test==='pilot'&&$('lab-repeat').checked){
     $('lab-sharing').textContent+=' Repeat these uploads each session until stopped or limited (20 sessions per public IP in 24 hours).';
   }
@@ -1955,7 +1956,8 @@ function labEvent(d){
   if(!labBusy)labRefresh=false;
   $('lab-offer').hidden=d.event!=='offer';
   const memoryLabel=({baseline:'Original memory plan',candidate:'Alternative memory plan',
-    tuned:'Async (tuned)',fallback:'Async (retry on original plan)'})[d.phase];
+    tuned:'Async (tuned)',fallback:'Async (retry on original plan)',
+    host_adam:'Async (retry with FP32 Adam in system RAM)'})[d.phase];
   if(d.event==='offer'){
     labChoice=d.choice;
     $('lab-missing').textContent=d.phase==='torch'?'Torch BF16 works. SENECA needs fla-core 0.6.2 and compatible Triton for FLA.':'SENECA needs a compatible GPU environment.';
