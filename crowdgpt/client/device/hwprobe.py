@@ -376,7 +376,12 @@ def _publish_backends(api, data):
             api.selected_backend = best
     api.emit('backends', {'available': avail,
                           'current': api.selected_backend, 'probing': False})
-    api.emit('gpus', gpu_pin._gpus_event(data.get("gpus") or []))
+    gpus = data.get("gpus") or []
+    gpu_ev = gpu_pin._gpus_event(gpus)
+    api.emit('gpus', gpu_ev)
+    if hasattr(api, "_emit_training_options"):
+        api._emit_training_options(available=avail, gpus=gpus,
+                                   selected_gpus=gpu_ev.get("selected"), probing=False)
 
 
 def _probe_backends_now(api=None):

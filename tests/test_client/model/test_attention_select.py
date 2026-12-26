@@ -886,6 +886,16 @@ class CudnnOptInTest(_Clean):
             with self.assertRaises(RuntimeError):
                 fn(q, k, v)
 
+    def test_saved_ui_option_selects_cudnn_without_env(self):
+        dev = torch.device("cuda", 0)
+        with mock.patch.object(torch.version, "hip", None, create=True), \
+                mock.patch.object(client.training_opts, "load", return_value={"attn": "cudnn", "r9700_fla": False}), \
+                mock.patch.object(client.kernel_select, "_attn_probe", return_value=0.0) as probe:
+            picked = client.kernel_select._select_attention(dev, 4096, (True, torch.bfloat16))
+        self.assertEqual(picked, "cudnn")
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args[0][0], "cudnn")
+
 
 @unittest.skipUnless(
     os.getenv("CROWDGPT_TEST_CUDNN") == "1"

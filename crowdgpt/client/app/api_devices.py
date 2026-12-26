@@ -1,6 +1,6 @@
 """The dashboard API's device settings: backends, GPU, memory budget."""
 import json
-from crowdgpt.client.core import storage
+from crowdgpt.client.core import storage, training_opts
 from crowdgpt.client.device import gpu_pin, hwprobe, vram_budget, burn_backend
 
 
@@ -18,9 +18,34 @@ class DeviceSettings:
         self.emit('backends', {'available': avail,
                                'current': self.selected_backend, 'probing': probing})
         self.emit('vram', {'current': self.vram_gb})
-        self.emit('gpus', gpu_pin._gpus_event(hwprobe._BACKEND_CACHE.get("gpus") or []))
+        gpus = hwprobe._BACKEND_CACHE.get("gpus") or []
+        gpu_ev = gpu_pin._gpus_event(gpus)
+        self.emit('gpus', gpu_ev)
+        self._emit_training_options(available=avail, gpus=gpus,
+                                    selected_gpus=gpu_ev.get("selected"), probing=probing)
         if probing:
             hwprobe.probe_backends_async(self)
+
+    def _emit_training_options(self, available=None, gpus=None, selected_gpus=None, probing=False):
+        cached = hwprobe._BACKEND_CACHE.get("available")
+        if available is None:
+            probing = cached is None
+            probe = hwprobe._HW_PROBE.get("data") or {}
+            available = burn_backend.with_available(cached or {"cpu": True}, probe)
+        if gpus is None:
+            gpus = hwprobe._BACKEND_CACHE.get("gpus") or []
+        if selected_gpus is None:
+            selected_gpus = gpu_pin._gpus_event(gpus).get("selected")
+        sel = getattr(self, "selected_backend", "auto")
+        self.emit('training_options', training_opts.event_payload(
+            available=available,
+            selected_backend=sel,
+            gpus=gpus,
+            selected_gpus=selected_gpus,
+            vram_gb=getattr(self, "vram_gb", 0.0),
+            probing=probing,
+            is_native=burn_backend.is_burn_backend(sel),
+        ))
 
     def set_gpu(self, idx):
         """One GPU index, or a list of them to train on together."""
@@ -50,6 +75,32 @@ class DeviceSettings:
         except Exception: pass
         vram_budget.apply_vram_override(gb); busy = self.thread is not None and self.thread.is_alive()
         self.emit('log', f"VRAM limit: {'Auto' if gb <= 0 else f'{gb:g} GB'}" + (" (applies from the next round)" if busy else ""))
+        self._emit_training_options()
+
+    def set_attn(self, mode):
+        env = training_opts.env_overrides()["attn"]
+        if env:
+            self.emit('log', f"Attention kernel is controlled by CROWDGPT_ATTN={env}; unset it to change from Settings.")
+            self._emit_training_options()
+            return
+        picked = training_opts.normalize_attn(mode)
+        training_opts.save(attn=picked)
+        busy = self.thread is not None and self.thread.is_alive()
+        label = {"auto": "Auto", "cudnn": "cuDNN (experimental)", "fastest": "Fastest"}[picked]
+        self.emit('log', f"Attention kernel → {label}" + (" (applies from the next round)" if busy else ""))
+        self._emit_training_options()
+
+    def set_r9700_fla(self, enabled):
+        env = training_opts.env_overrides()["r9700_fla"]
+        if env is not None:
+            self.emit('log', f"R9700 BF16/FLA profile is controlled by CROWDGPT_R9700_FLA={'1' if env else '0'}; unset it to change from Settings.")
+            self._emit_training_options()
+            return
+        on = bool(enabled)
+        training_opts.save(r9700_fla=on)
+        busy = self.thread is not None and self.thread.is_alive()
+        self.emit('log', f"R9700 BF16/FLA profile: {'On' if on else 'Off'}" + (" (applies from the next round)" if busy else ""))
+        self._emit_training_options()
 
     def set_backend(self, backend_name):
         was = self.selected_backend

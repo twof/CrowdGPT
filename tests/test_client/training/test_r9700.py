@@ -47,6 +47,13 @@ class R9700Tests(unittest.TestCase):
         self.name.assert_not_called()
         self.assertEqual(self.model.ckpt_blocks, 17)
 
+    def test_saved_ui_option_enables_profile_without_env(self):
+        with patch.dict(os.environ, {"CROWDGPT_R9700_FLA": ""}), \
+                patch.object(r9700.training_opts, "load", return_value={"attn": "auto", "r9700_fla": True}):
+            self.configure()
+        self.assertEqual(self.model.ckpt_blocks, 8)
+        self.emit.assert_called_once()
+
     def test_no_other_devices_or_recipes(self):
         for key, value in (("_is_crowd_v17", False), ("deltanet_kernel", "torch"),
                            ("optim_offload", True), ("head_on_gpu", False), ("gpu_layers", 19),

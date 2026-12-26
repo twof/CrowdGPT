@@ -12,7 +12,7 @@ def _migrate_cwd_checkpoints():
     try:
         if not old.is_dir() or old.resolve() == storage.CHECKPOINT_DIR: return
     except OSError: return
-    for name in ("hf_weights", "auth_token.json", "selected_backend.json", "selected_vram.json"):
+    for name in ("hf_weights", "auth_token.json", "selected_backend.json", "selected_vram.json", "training_options.json"):
         src, dst = old / name, storage.CHECKPOINT_DIR / name
         if src.exists() and not dst.exists():
             try: shutil.move(str(src), str(dst)); log.info(f"[cache] moved {src} -> {dst}")

@@ -1,0 +1,1 @@
+Added Settings → Training controls for the experimental attention kernel (`Auto` / `cuDNN` / `Fastest`) and the 32 GB Radeon AI PRO R9700 BF16/FLA profile, disabled automatically on incompatible hardware and overridden by `CROWDGPT_ATTN` / `CROWDGPT_R9700_FLA` when set in the environment.

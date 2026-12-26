@@ -2,7 +2,7 @@
 import logging, math, os, subprocess, sys, time
 import torch
 
-from crowdgpt.client.core import config
+from crowdgpt.client.core import config, training_opts
 from crowdgpt.client.device import accel
 from crowdgpt.client.model import kernels
 
@@ -138,7 +138,7 @@ def _select_attention(device, sl=config.MAX_SEQ_LEN, autocast=(False, None), emi
     if device is None: device = torch.device("cpu")
     key = _attn_key(device)
     say = (lambda m: emit('log', m)) if emit else log.info
-    mode = (os.environ.get("CROWDGPT_ATTN") or "auto").strip().lower()
+    mode = training_opts.effective_attn()
     order = _attn_default_order(device)
     dtype = autocast[1] if autocast and autocast[0] and autocast[1] is not None else torch.float32
     if mode == "cudnn" and (device.type != "cuda" or getattr(torch.version, "hip", None)
