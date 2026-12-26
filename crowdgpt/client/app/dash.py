@@ -10,6 +10,7 @@ Two sources, both read-only:
 Dash.observe() is called for every UI event and never raises. A background thread polls the
 coordinator and pushes one 'dash' event with the whole snapshot to the page.
 """
+import bisect
 import datetime as dt
 import json
 import re
@@ -147,19 +148,75 @@ def with_sessions(items):
     return out
 
 
-def task_intervals(items, now):
+class _JournalIndex:
+    """Pre-indexed view of a journal slice so dashboard builders stay O(N log N)."""
+
+    def __init__(self, items):
+        self.items = items
+        self.tasks = []
+        self.statuses = []
+        self.outcomes = []
+        self.tasks_by_id = {}
+        self.task_ends_by_id = {}
+        self.first_task_end_by_id = {}
+        self.first_outcome_by_pool = {}
+        self.round_cut_ts = []
+        self.waitnotes = []
+        for e in items:
+            kind = e.get("kind")
+            if kind == "task":
+                self.tasks.append(e)
+                tid = e.get("taskId")
+                self.tasks_by_id.setdefault(tid, []).append(e["ts"])
+            elif kind == "status":
+                self.statuses.append(e)
+            elif kind == "task_end":
+                tid = e.get("taskId")
+                self.task_ends_by_id.setdefault(tid, []).append(e)
+                if tid not in self.first_task_end_by_id:
+                    self.first_task_end_by_id[tid] = e
+            elif kind == "outcome":
+                self.outcomes.append(e)
+                pool = e.get("pool")
+                if pool and pool not in self.first_outcome_by_pool:
+                    self.first_outcome_by_pool[pool] = e
+            elif kind == "log":
+                if ROUND_CUT_RE.match(str(e.get("text") or "")):
+                    self.round_cut_ts.append(e["ts"])
+            elif kind == "waitnote":
+                self.waitnotes.append(e)
+
+        self.all_task_ts = sorted(t["ts"] for t in self.tasks)
+        for ts_list in self.tasks_by_id.values():
+            ts_list.sort()
+        self.task_end_ts_by_id = {}
+        for tid, ends in self.task_ends_by_id.items():
+            ends.sort(key=lambda e: e["ts"])
+            self.task_end_ts_by_id[tid] = [e["ts"] for e in ends]
+        self.statuses_by_ts = sorted(self.statuses, key=lambda s: s["ts"])
+        self.status_ts = [s["ts"] for s in self.statuses_by_ts]
+        self.upload_ts = [s["ts"] for s in self.statuses_by_ts if s.get("s") == "uploading"]
+        self.stop_status_ts = [s["ts"] for s in self.statuses_by_ts if s.get("s") in ("idle", "off")]
+        self.round_cut_ts.sort()
+        self.waitnotes_by_ts = sorted(self.waitnotes, key=lambda n: n["ts"])
+        self.waitnote_ts = [n["ts"] for n in self.waitnotes_by_ts]
+
+
+def task_intervals(items, now, *, _idx=None):
     """[(task_entry, start, end, ended)] in journal order.
 
     A task ends at the first waiting/idle status after its upload started; one that never reached
     the upload ends at the first waiting/idle status (stopped or failed). A task with neither, and
     no later task, is still running (end = now)."""
-    tasks = [e for e in items if e.get("kind") == "task"]
-    statuses = [e for e in items if e.get("kind") == "status"]
+    idx = _idx if _idx is not None else _JournalIndex(items)
+    tasks = idx.tasks
     out = []
     for i, t in enumerate(tasks):
         start = t["ts"]
         nxt = tasks[i + 1]["ts"] if i + 1 < len(tasks) else None
-        seq = [s for s in statuses if s["ts"] > start and (nxt is None or s["ts"] < nxt)]
+        lo = bisect.bisect_right(idx.status_ts, start)
+        hi = bisect.bisect_left(idx.status_ts, nxt) if nxt is not None else len(idx.status_ts)
+        seq = idx.statuses_by_ts[lo:hi]
         up = next((k for k, s in enumerate(seq) if s.get("s") == "uploading"), None)
         after = seq[up + 1:] if up is not None else seq
         end = next((s["ts"] for s in after if s.get("s") in ("waiting", "idle", "off")), None)
@@ -179,13 +236,25 @@ def outcome_kind(outcome):
     return "ok"
 
 
-def _retried_at(t, items):
+def _retried_at(t, items, *, _idx=None):
     """When the client took the same task again (it re-joins its task after a restart), else never."""
+    if _idx is not None:
+        ts_list = _idx.tasks_by_id.get(t.get("taskId"))
+        if not ts_list:
+            return float("inf")
+        pos = bisect.bisect_right(ts_list, t["ts"])
+        return ts_list[pos] if pos < len(ts_list) else float("inf")
     return next((e["ts"] for e in items if e.get("kind") == "task" and e.get("taskId") == t.get("taskId")
                  and e["ts"] > t["ts"]), float("inf"))
 
 
-def _reached_upload(t, items):
+def _reached_upload(t, items, *, _idx=None):
+    if _idx is not None:
+        pos = bisect.bisect_right(_idx.all_task_ts, t["ts"])
+        nxt = _idx.all_task_ts[pos] if pos < len(_idx.all_task_ts) else float("inf")
+        lo = bisect.bisect_right(_idx.upload_ts, t["ts"])
+        hi = bisect.bisect_left(_idx.upload_ts, nxt) if nxt != float("inf") else len(_idx.upload_ts)
+        return lo < hi
     nxt = next((e["ts"] for e in items if e.get("kind") == "task" and e["ts"] > t["ts"]), float("inf"))
     return any(e.get("kind") == "status" and e.get("s") == "uploading" and t["ts"] < e["ts"] < nxt for e in items)
 
@@ -193,29 +262,57 @@ def _reached_upload(t, items):
 NO_RESULT_S = 3 * 3600   # a pool settles well before this; an upload still without a result is "unk"
 
 
-def task_result(t, items, now=None):
+def task_result(t, items, now=None, *, _idx=None):
     """ok / part / bad / pend / unk / abort for a finished task, from its upload result and its pool's
     outcome. A try that never reached the upload is abort whatever its pool did: the pool's result isn't
     about it. An upload whose result hasn't turned up NO_RESULT_S later is unk (not found)."""
     pool = t.get("pool")
-    until = _retried_at(t, items)
-    end = next((e for e in items if e.get("kind") == "task_end" and e.get("taskId") == t.get("taskId")
-                and t["ts"] <= e["ts"] < until), None)
+    until = _retried_at(t, items, _idx=_idx)
+    if _idx is not None:
+        tid = t.get("taskId")
+        ends = _idx.task_ends_by_id.get(tid)
+        end = None
+        if ends:
+            ts_list = _idx.task_end_ts_by_id[tid]
+            pos = bisect.bisect_left(ts_list, t["ts"])
+            if pos < len(ends) and ts_list[pos] < until:
+                end = ends[pos]
+    else:
+        end = next((e for e in items if e.get("kind") == "task_end" and e.get("taskId") == t.get("taskId")
+                    and t["ts"] <= e["ts"] < until), None)
     if end is not None and end.get("result") != "submitted":
         return "bad"
-    if end is None and not _reached_upload(t, items):
+    if end is None and not _reached_upload(t, items, _idx=_idx):
         return "abort"
-    for e in items:
-        if e.get("kind") == "outcome" and pool and e.get("pool") == pool:
-            return outcome_kind(e)
+    if _idx is not None:
+        outcome = _idx.first_outcome_by_pool.get(pool) if pool else None
+        if outcome is not None:
+            return outcome_kind(outcome)
+    else:
+        for e in items:
+            if e.get("kind") == "outcome" and pool and e.get("pool") == pool:
+                return outcome_kind(e)
     if end is not None:
         return "unk" if now is not None and now - end["ts"] > NO_RESULT_S else "pend"
     return "abort"
 
 
-def _still_sending(t, items, now):
+def _still_sending(t, items, now, *, _idx=None):
     """The upload started and nothing has ended it yet: no result, no later task, no stop or restart.
     The client keeps retrying in the background and takes no new work until the coordinator has it."""
+    if _idx is not None:
+        pos = bisect.bisect_right(_idx.upload_ts, t["ts"])
+        up = _idx.upload_ts[pos] if pos < len(_idx.upload_ts) else None
+        if up is None or now - up > NO_RESULT_S:
+            return False
+        if bisect.bisect_right(_idx.all_task_ts, t["ts"]) < len(_idx.all_task_ts):
+            return False
+        if bisect.bisect_right(_idx.stop_status_ts, t["ts"]) < len(_idx.stop_status_ts):
+            return False
+        end_ts = _idx.task_end_ts_by_id.get(t.get("taskId"))
+        if end_ts and bisect.bisect_right(end_ts, t["ts"]) < len(end_ts):
+            return False
+        return True
     up = next((e["ts"] for e in items if e.get("kind") == "status" and e.get("s") == "uploading" and e["ts"] > t["ts"]), None)
     if up is None or now - up > NO_RESULT_S:
         return False
@@ -225,17 +322,22 @@ def _still_sending(t, items, now):
                    for e in items)
 
 
-def _unsettled_upload(t, items, s, e, now):
+def _unsettled_upload(t, items, s, e, now, *, _idx=None):
     """send while the upload is still going, pend when it reached the upload and then nothing came back."""
+    if _idx is not None:
+        if bisect.bisect_right(_idx.upload_ts, s) >= bisect.bisect_right(_idx.upload_ts, e):
+            return None
+        return "send" if _still_sending(t, items, now, _idx=_idx) else "pend"
     if not any(x.get("kind") == "status" and x.get("s") == "uploading" and s < x["ts"] <= e for x in items):
         return None
     return "send" if _still_sending(t, items, now) else "pend"
 
 
-def build_prev(items, now, cur_task=None):
+def build_prev(items, now, cur_task=None, *, _idx=None):
     """The last task we delivered before the running one, for the cross-check and counted steps: its pool
     usually settles while the next task trains. {taskId, chunk, k}, or None when the newest upload of
     another task failed or is older than NO_RESULT_S."""
+    idx = _idx if _idx is not None else _JournalIndex(items)
     for end in reversed([e for e in items if e.get("kind") == "task_end"]):
         if now - end["ts"] > NO_RESULT_S:
             return None
@@ -247,32 +349,39 @@ def build_prev(items, now, cur_task=None):
                   and e["ts"] <= end["ts"]), None)
         if t is None:
             return None
-        return {"taskId": t.get("taskId"), "chunk": t.get("chunk"), "k": task_result(t, items, now)}
+        return {"taskId": t.get("taskId"), "chunk": t.get("chunk"), "k": task_result(t, items, now, _idx=idx)}
     return None
 
 
-def build_strip(items, now, window=WINDOW_S):
+def build_strip(items, now, window=WINDOW_S, *, _idx=None):
+    idx = _idx if _idx is not None else _JournalIndex(items)
     lo = now - window
     segs, busy, accepted, discarded = [], 0.0, 0, 0
-    spans = task_intervals(items, now)
+    spans = task_intervals(items, now, _idx=idx)
     for t, s, e, ended in spans:
         if e < lo:
             continue
-        k = task_result(t, items, now) if ended else "run"
-        cut = k == "abort" and round_cut(items, s, e)
+        k = task_result(t, items, now, _idx=idx) if ended else "run"
+        cut = k == "abort" and round_cut(items, s, e, _idx=idx)
         if cut:
             k = "bad"
         if k == "abort":
-            k = _unsettled_upload(t, items, s, e, now) or k
+            k = _unsettled_upload(t, items, s, e, now, _idx=idx) or k
         seg = {"s": max(s, lo), "e": e, "k": k, "chunk": t.get("chunk")}
         if k == "bad":
-            seg["why"] = "Round ended first" if cut else short_reason(t, items)
+            seg["why"] = "Round ended first" if cut else short_reason(t, items, _idx=idx)
         segs.append(seg)
         busy += e - max(s, lo)
         accepted += k == "ok"
         discarded += k == "bad"
     # waiting time outside tasks, and how long the client was running at all
-    st = [e for e in items if e.get("kind") == "status"]
+    st = idx.statuses
+    ordered_spans = (
+        len(spans) <= 1
+        or all(spans[j][1] <= spans[j + 1][1] and spans[j][2] <= spans[j + 1][2]
+               for j in range(len(spans) - 1))
+    )
+    span_ends = [te_ for _, _, te_, _ in spans] if ordered_spans else None
     running = 0.0
     for i, s in enumerate(st):
         a, b = s["ts"], (st[i + 1]["ts"] if i + 1 < len(st) else now)
@@ -282,12 +391,23 @@ def build_strip(items, now, window=WINDOW_S):
         running += b - a
         if s.get("s") != "waiting":
             continue
-        for _, ts_, te_, _ in spans:          # trim the wait to the part outside every task
-            if ts_ < b and te_ > a:
-                if ts_ > a:
-                    b = min(b, ts_)
-                else:
-                    a = max(a, te_)
+        if ordered_spans:
+            j = bisect.bisect_right(span_ends, a)
+            while j < len(spans) and spans[j][1] < b:
+                _, ts_, te_, _ = spans[j]
+                if te_ > a:
+                    if ts_ > a:
+                        b = min(b, ts_)
+                    else:
+                        a = max(a, te_)
+                j += 1
+        else:
+            for _, ts_, te_, _ in spans:          # trim the wait to the part outside every task
+                if ts_ < b and te_ > a:
+                    if ts_ > a:
+                        b = min(b, ts_)
+                    else:
+                        a = max(a, te_)
         if b - a >= 60:
             segs.append({"s": a, "e": b, "k": "wait"})
     segs.sort(key=lambda x: x["s"])
@@ -298,16 +418,17 @@ def build_strip(items, now, window=WINDOW_S):
 WAIT_SHOWN_S = 5 * 60
 
 
-def build_activity(items, now=None, limit=60):
+def build_activity(items, now=None, limit=60, *, _idx=None):
     """Newest first. Uploads drop out once their pool has a result; waits show when they last 5 min or more."""
     now = time.time() if now is None else now
+    idx = _idx if _idx is not None else _JournalIndex(items)
     out = []
-    chunks = {e.get("taskId"): e.get("chunk") for e in items if e.get("kind") == "task"}
-    pools = {e.get("taskId"): e.get("pool") for e in items if e.get("kind") == "task"}
-    settled = {e.get("pool") for e in items if e.get("kind") == "outcome"}
-    last_try = {e.get("pool"): e for e in items if e.get("kind") == "task" and e.get("pool")}
-    statuses = [e for e in items if e.get("kind") == "status"]
-    running = {t.get("taskId") for t, _, _, ended in task_intervals(items, now) if not ended}
+    chunks = {e.get("taskId"): e.get("chunk") for e in idx.tasks}
+    pools = {e.get("taskId"): e.get("pool") for e in idx.tasks}
+    settled = set(idx.first_outcome_by_pool)
+    last_try = {e.get("pool"): e for e in idx.tasks if e.get("pool")}
+    statuses = idx.statuses
+    running = {t.get("taskId") for t, _, _, ended in task_intervals(items, now, _idx=idx) if not ended}
     etas = {e.get("taskId"): e.get("min") for e in items if e.get("kind") == "eta"}
     for e in items:
         k = e.get("kind")
@@ -340,7 +461,7 @@ def build_activity(items, now=None, limit=60):
             else:
                 out.append({"ts": e["ts"], "k": "bad", "a": f"{name[0].upper() + name[1:]} lost", "b": e.get("detail") or ""})
         elif k == "outcome":
-            if e.get("pool") in last_try and task_result(last_try[e["pool"]], items) == "abort":
+            if e.get("pool") in last_try and task_result(last_try[e["pool"]], items, _idx=idx) == "abort":
                 continue                      # our result never reached that pool
             c = e.get("chunk")
             name = f"Chunk {c:,}" if isinstance(c, int) else "Your task"
@@ -384,7 +505,9 @@ def build_activity(items, now=None, limit=60):
         end = statuses[i]["ts"] if i < len(statuses) else now
         if end - start >= WAIT_SHOWN_S:
             mins = f"{round((end - start) / 60)} min" + ("" if i < len(statuses) else " so far")
-            notes = [n.get("text", "") for n in items if n.get("kind") == "waitnote" and start <= n["ts"] <= end]
+            wn_lo = bisect.bisect_left(idx.waitnote_ts, start)
+            wn_hi = bisect.bisect_right(idx.waitnote_ts, end)
+            notes = [n.get("text", "") for n in idx.waitnotes_by_ts[wn_lo:wn_hi]]
             if any("matchmaking" in n for n in notes):
                 out.append({"ts": start, "k": "wait", "a": "Waiting for a partner", "b": f"no GPU with matching hardware free, {mins}"})
             else:
@@ -393,8 +516,10 @@ def build_activity(items, now=None, limit=60):
     return out[:limit]
 
 
-def round_cut(items, s, e):
+def round_cut(items, s, e, *, _idx=None):
     """True when the client logged that the round ended under a task that ran from s to e."""
+    if _idx is not None:
+        return bisect.bisect_right(_idx.round_cut_ts, s) < bisect.bisect_right(_idx.round_cut_ts, e + 5)
     return any(x.get("kind") == "log" and s < x["ts"] <= e + 5 and ROUND_CUT_RE.match(str(x.get("text") or ""))
                for x in items)
 
@@ -430,14 +555,20 @@ def paired_with(peers, pool_size):
     return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
-def short_reason(t, items):
+def short_reason(t, items, *, _idx=None):
     """A few words for the label over a discarded task in the strip."""
-    end = next((e for e in items if e.get("kind") == "task_end" and e.get("taskId") == t.get("taskId")), None)
+    if _idx is not None:
+        end = _idx.first_task_end_by_id.get(t.get("taskId"))
+    else:
+        end = next((e for e in items if e.get("kind") == "task_end" and e.get("taskId") == t.get("taskId")), None)
     if end is not None and end.get("result") == "not_counted":
         return "Not counted"
     if end is not None and end.get("result") != "submitted":
         return "Upload failed"
-    o = next((e for e in items if e.get("kind") == "outcome" and t.get("pool") and e.get("pool") == t.get("pool")), None)
+    if _idx is not None:
+        o = _idx.first_outcome_by_pool.get(t.get("pool")) if t.get("pool") else None
+    else:
+        o = next((e for e in items if e.get("kind") == "outcome" and t.get("pool") and e.get("pool") == t.get("pool")), None)
     reason = str((o or {}).get("reason") or "")
     closed_by = str((o or {}).get("closed_by") or "")
     if reason == "missing_peer":
@@ -479,19 +610,20 @@ LAST_SHOW_S = 10 * 60   # the result banner stays this long; the activity list k
 OUTCOME_LOOKBACK_S = 24 * 3600   # a delivered task's result may come in while the client is closed
 
 
-def build_last(items, now=None):
+def build_last(items, now=None, *, _idx=None):
     """The newest task whose pool has a public outcome: {ts, chunk, k, why}. Pools we never delivered
     to are skipped, and nothing is returned once the newest result is LAST_SHOW_S old."""
-    tasks = {e.get("pool"): e for e in items if e.get("kind") == "task" and e.get("pool")}
-    for o in reversed([e for e in items if e.get("kind") == "outcome"]):
+    idx = _idx if _idx is not None else _JournalIndex(items)
+    tasks = {e.get("pool"): e for e in idx.tasks if e.get("pool")}
+    for o in reversed(idx.outcomes):
         if now is not None and now - o["ts"] > LAST_SHOW_S:
             return None
         t = tasks.get(o.get("pool"))
-        k = task_result(t, items) if t is not None else outcome_kind(o)
+        k = task_result(t, items, _idx=idx) if t is not None else outcome_kind(o)
         if k == "abort":
             continue
         if k == "bad":
-            end = next((e for e in items if t is not None and e.get("kind") == "task_end" and e.get("taskId") == t.get("taskId")), None)
+            end = idx.first_task_end_by_id.get(t.get("taskId")) if t is not None else None
             why = "the upload didn't reach the server" if end is not None and end.get("result") != "submitted" else discard_reason(o)
         elif k == "part":
             why = f"{o.get('survivors')} of {o.get('submitted')} results kept"
@@ -622,19 +754,23 @@ def build_hardware(breakdown):
     return out
 
 
-def build_tasks(items, now, limit=60):
+def build_tasks(items, now, limit=60, *, _idx=None):
     """Contributions page: every task in the journal, newest first, with its result and how long it took."""
+    idx = _idx if _idx is not None else _JournalIndex(items)
+    spans = task_intervals(items, now, _idx=idx)
+    if limit is not None:
+        spans = spans[-limit:] if limit > 0 else []
     out = []
-    for t, s, e, ended in task_intervals(items, now):
-        k = task_result(t, items, now) if ended else "run"
-        if k == "abort" and round_cut(items, s, e):
+    for t, s, e, ended in spans:
+        k = task_result(t, items, now, _idx=idx) if ended else "run"
+        if k == "abort" and round_cut(items, s, e, _idx=idx):
             k = "bad"
         if k == "abort":
-            k = _unsettled_upload(t, items, s, e, now) or k
+            k = _unsettled_upload(t, items, s, e, now, _idx=idx) or k
         out.append({"ts": s, "chunk": t.get("chunk"), "pool": t.get("pool"), "steps": t.get("steps"),
                     "round": t.get("round"), "k": k, "dur": round(e - s)})
     out.reverse()
-    return out[:limit]
+    return out
 
 
 def build_rounds(body, limit=None):
@@ -1026,8 +1162,13 @@ class Dash:
             self._t[key] = now - every + wait
 
     def poll(self):
+        if self._stop.is_set():
+            return
         now = time.time()
-        stats = self._get("/api/stats")
+        try:
+            stats = self._get("/api/stats")
+        except Exception:
+            stats = None
         if isinstance(stats, dict):
             mm = stats.get("matchmaking") or {}
             gpus = stats.get("activeGpus")
@@ -1045,7 +1186,14 @@ class Dash:
                 if isinstance(gpus, int) and gpus > (best.get("n") or 0):
                     self.cache["bestGpus"] = {"n": gpus, "d": dt.date.today().isoformat()}
                     self._save_cache()
-        self._poll_outcomes()
+        if self._stop.is_set():
+            return
+        try:
+            self._poll_outcomes()
+        except Exception:
+            pass
+        if self._stop.is_set():
+            return
         if now - self._t["rounds"] >= ALLTIME_EVERY_S:
             try:
                 body = self._get("/api/loss_history", rounds=20000)
@@ -1057,12 +1205,19 @@ class Dash:
                 if isinstance(body, dict):
                     self.loss_body = {"rounds": body.get("rounds"), "pools": body.get("pools")}
             self._mark_poll("rounds", ok, ALLTIME_EVERY_S, now)
+        if self._stop.is_set():
+            return
         if now - self._t["pending"] >= PENDING_EVERY_S:
-            pbody = self._get("/api/loss_history", rounds=6, pools=600)
+            try:
+                pbody = self._get("/api/loss_history", rounds=6, pools=600)
+            except Exception:
+                pbody = None
             ok = isinstance(pbody, dict)
             if ok:
                 self.pending_body = {"rounds": pbody.get("rounds"), "pools": pbody.get("pools")}
             self._mark_poll("pending", ok, PENDING_EVERY_S, now)
+        if self._stop.is_set():
+            return
         me = self.user_fn()
         personal = bool(me and me != "anonymous")
         limit = 1000 if personal else 1
@@ -1083,12 +1238,15 @@ class Dash:
                 self.week_at = now
                 self.week_limit = limit
             self._mark_poll("week", ok, ALLTIME_EVERY_S, now)
-        if not personal:
+        if not personal or self._stop.is_set():
             return
         self._cache_for(me)
         key = me.lower()
         if now - self._t["daily"] >= DAILY_EVERY_S:
-            rows = self._get("/api/leaderboard/daily", limit=1000)
+            try:
+                rows = self._get("/api/leaderboard/daily", limit=1000)
+            except Exception:
+                rows = None
             if isinstance(rows, dict):
                 rows = rows.get("leaderboard")
             if isinstance(rows, list):
@@ -1105,8 +1263,13 @@ class Dash:
                 with self._cache_lock:
                     if self.cache.get("account") == key:
                         self._mark_poll("daily", False, DAILY_EVERY_S, now)
+        if self._stop.is_set():
+            return
         if now - self._t["alltime"] >= ALLTIME_EVERY_S:
-            rows = self._get("/api/leaderboard")
+            try:
+                rows = self._get("/api/leaderboard")
+            except Exception:
+                rows = None
             if isinstance(rows, list):
                 self.alltime_rows = rows
                 mine = next((r for r in rows if same_user(r.get("username"), me)), None)
@@ -1224,14 +1387,22 @@ class Dash:
         lim = 500 if now - since < 6 * 3600 else 2000      # the server returns the newest `limit` events after `since`
         me = self.user_fn()
         subs = {}
-        body = self._get("/api/public_log", type="submission", since=since, limit=lim)
+        try:
+            body = self._get("/api/public_log", type="submission", since=since, limit=lim)
+        except Exception:
+            body = None
         for ev in (body or {}).get("events", []) if isinstance(body, dict) else []:
             if ev.get("pool") in waiting and ev.get("user") and not same_user(ev["user"], me):
                 subs.setdefault(ev["pool"], [])
                 if ev["user"] not in subs[ev["pool"]]:
                     subs[ev["pool"]].append(ev["user"])
         for etype in ("pool_passed", "pool_discarded"):
-            body = self._get("/api/public_log", type=etype, since=since, limit=lim)
+            if self._stop.is_set():
+                return
+            try:
+                body = self._get("/api/public_log", type=etype, since=since, limit=lim)
+            except Exception:
+                body = None
             for ev in (body or {}).get("events", []) if isinstance(body, dict) else []:
                 p = ev.get("pool")
                 if p in waiting and p not in seen:
@@ -1249,7 +1420,9 @@ class Dash:
         now = time.time()
         items = with_sessions(self.journal.snapshot())
         recent = [e for e in items if e.get("ts", 0) >= now - RECENT_S]
-        strip = build_strip(recent, now)
+        items_idx = _JournalIndex(items)
+        recent_idx = _JournalIndex(recent)
+        strip = build_strip(recent, now, _idx=recent_idx)
         if strip:
             strip["tokens"] = merged_tokens(self.loss_body, items, strip["from"], now)
         today_utc = dt.datetime.now(dt.timezone.utc).date()
@@ -1265,8 +1438,8 @@ class Dash:
             status = self.status
         cur_task_id = cur.get("taskId") if cur else None
         if cur is not None:
-            entry = next((e for e in reversed(recent) if e.get("kind") == "task" and e.get("taskId") == cur_task_id), None)
-            result = task_result(entry, recent, now) if entry is not None else "abort"
+            entry = next((e for e in reversed(recent_idx.tasks) if e.get("taskId") == cur_task_id), None)
+            result = task_result(entry, recent, now, _idx=recent_idx) if entry is not None else "abort"
             if status == "idle":
                 # stopped: the cross-check bar still follows this task's pool outcome, which usually
                 # lands after the stop (the client polls it while idle), so keep just its id and result
@@ -1278,10 +1451,10 @@ class Dash:
             "v": 1, "now": now, "user": me, "since": items[0]["ts"] if items else None,
             "status": status,
             "cur": cur,
-            "prev": build_prev(recent, now, cur_task_id),
+            "prev": build_prev(recent, now, cur_task_id, _idx=recent_idx),
             "strip": strip,
-            "activity": build_activity(recent, now),
-            "last": build_last(items, now),
+            "activity": build_activity(recent, now, _idx=recent_idx),
+            "last": build_last(items, now, _idx=items_idx),
             "net": ({**self.net, "best": best.get("n"), "bestAt": best.get("d")} if self.net else None),
             "epoch": build_epoch(self.epoch_ds, items),
             "rank": build_rank(self.daily_rows, me) if personal else None,
@@ -1296,7 +1469,7 @@ class Dash:
                       if personal else None),
             "rounds": list(self.rounds),
             "pending": build_pending(self.pending_body or self.loss_body, items),
-            "tasks": build_tasks(items, now),
+            "tasks": build_tasks(items, now, _idx=items_idx),
             "total": contributions if personal else None,
             "goal": build_goal((self.net or {}).get("tokens"), self.week_total, self.week_at or now),
         }
