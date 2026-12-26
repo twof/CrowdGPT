@@ -4,6 +4,26 @@ Every version of the CrowdGPT client, newest first, as shown on https://www.crow
 Notes for the next version go in changes/next/ (see changes/README.md) and are moved here when a
 release is signed. The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 4.58 - 2026-12-26
+
+### New
+- On a 32 GB Radeon AI PRO R9700, set `CROWDGPT_R9700_FLA=1` to try the Crowd-v1.7 profile for compiled BF16 training with FLA. It requires a training budget of at least 28.8 GiB and respects the pool's choice of optimiser (#529).
+- On NVIDIA GPUs, set `CROWDGPT_ATTN=cudnn` to try cuDNN attention for BF16 or FP16 training. The client checks the kernel before use and falls back if the check fails (#530).
+
+### Changed
+- With automatic updates enabled, supported Full and Everything installations can now add missing Triton and FLA packages at start-up. The task log explains why a client uses Torch. Set `CROWDGPT_AUTO_FLA=0` to skip automatic setup (#490).
+- SENECA Lab 4.10 lets you choose between a GPU speed test and Async training, with the full benchmark available as an extra option. If you reach a limit, the Lab explains why and shows when you can try again if a time is available (#521).
+
+### Fixed
+- Cross-checked cohort tasks now abort and release the slot immediately after a mid-round out-of-memory placement change or non-finite gradient step instead of uploading a diverged delta, and multi-GPU replicas honour the FP32 saved-activation setting (#516).
+- The dashboard now records and displays the coordinator's pool discard reason, distinguishing round-end closures, coordinator memory shortages, and solo check failures from cross-check mismatches (#517).
+- Fixed cohort precision checks and training error recovery. Tasks whose precision is incompatible with the local GPU are now released before downloading weights, forced 8-bit AdamW pools abort cleanly instead of falling back to FP32, and out-of-memory recovery replays accumulated microbatches and surfaces rebuild failures (#522).
+- Fixed CUDA architecture compatibility matching and multi-GPU replica setup. PyTorch wheel checks no longer misclassify newer or architecture-specific SM targets, and secondary GPUs now run attention kernel selection and use accurate replica VRAM and host-RAM budgets (#523).
+- Fixed installer stability on Windows and Linux. Log flushing no longer risks a UI deadlock, duplicate concurrent install or uninstall runs are prevented without blocking retries, an existing virtual environment is preserved if promotion fails, Windows ROCm installs optional GPU extras, and repeated WMI GPU queries are cached (#524).
+- Reduced GPU memory spikes when encoding Engram deltas and made network retry waits respond promptly to stop requests. Active weight downloads are also protected from cache cleanup while still in progress (#525).
+- Fixed desktop preference persistence, SENECA Lab runner shutdown stability, and concurrent optional GPU package staging. Auto-updates and UI watchdog restarts now wait while a SENECA Lab run is active (#526).
+- When crowdgpt-rs trains, it keeps its own speed estimate, so going back to the Python engine no longer gets tasks sized for the faster one. It also reports the client's real version to the server (#528).
+
 ## 4.57 - 2026-12-26
 
 ### New
