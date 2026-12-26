@@ -15,6 +15,7 @@ log = logging.getLogger("client")
 _SPARSE = {"feedback": None, "cfg": None, "key": ("unset",), "residual": None, "ef_meta": None}
 
 _EF_SCALE_CHUNK = 4 * 1024 * 1024   # 4M fp16 entries = 16 MB float32 scratch
+_DELTA_FEED_CHUNK = _EF_SCALE_CHUNK   # 4M float32 entries = 16 MB per streamed slice (multiple of SPK2_CHUNK)
 
 
 def _solo_ef_config():
@@ -326,12 +327,14 @@ def _sparse_base_block(model, iw_bf16, cfg, feedback):
     for n, p in model.named_parameters():
         if not param_layout._is_server_param(n, lora): continue
         s = p.numel(); flat = p.detach().reshape(-1)
-        cur = flat.to('cpu', torch.float32)
+        d = flat.to('cpu', torch.float32, copy=True)
         if n.endswith('.base.weight'):
             mod = lora.get(n[:-len('.base.weight')])
             if mod is not None:
-                cur = cur + mod.delta_weight().detach().reshape(-1).to('cpu', torch.float32)
-        d = cur - iw_bf16[o:o + s].float()
+                d.add_(mod.delta_weight().detach().reshape(-1).to('cpu', torch.float32))
+        for pos in range(0, s, _DELTA_FEED_CHUNK):
+            end = min(s, pos + _DELTA_FEED_CHUNK)
+            d[pos:end].sub_(iw_bf16[o + pos:o + end].float())
         if use_feedback: d = feedback.correct(n, d)
         idx, val = crowd_sparse.select(d, cfg)
         if use_feedback:
@@ -386,18 +389,30 @@ def _spk2_base_block(model, iw_bf16, cfg, residual, *, protect=False):
     for n, p in model.named_parameters():
         if not param_layout._is_server_param(n, lora): continue
         s = p.numel()
-        cur = p.detach().reshape(-1).to('cpu', torch.float32)
-        if n.endswith('.base.weight'):
-            mod = lora.get(n[:-len('.base.weight')])
-            if mod is not None:
-                cur = cur + mod.delta_weight().detach().reshape(-1).to('cpu', torch.float32)
-        delta = (cur - iw_bf16[o:o + s].float()).numpy()
-        if protect and s <= spk3.MAX_CONTROL_SIZE:
-            # Include loop embeddings and FiLM controls. Never enter top-k twice.
-            spans.append((o, s))
-            controls.append(delta)
+        flat = p.detach().reshape(-1)
+        mod = lora.get(n[:-len('.base.weight')]) if n.endswith('.base.weight') else None
+        is_control = protect and s <= spk3.MAX_CONTROL_SIZE
+        if mod is None and not is_control and s > _DELTA_FEED_CHUNK:
+            for pos in range(0, s, _DELTA_FEED_CHUNK):
+                end = min(s, pos + _DELTA_FEED_CHUNK)
+                piece = flat[pos:end].to('cpu', torch.float32, copy=True)
+                piece.sub_(iw_bf16[o + pos:o + end].float())
+                w.feed(piece.numpy())
+                del piece
         else:
-            w.feed(delta)
+            cur = flat.to('cpu', torch.float32, copy=True)
+            if mod is not None:
+                cur.add_(mod.delta_weight().detach().reshape(-1).to('cpu', torch.float32))
+            for pos in range(0, s, _DELTA_FEED_CHUNK):
+                end = min(s, pos + _DELTA_FEED_CHUNK)
+                cur[pos:end].sub_(iw_bf16[o + pos:o + end].float())
+            delta = cur.numpy()
+            if is_control:
+                # Include loop embeddings and FiLM controls. Never enter top-k twice.
+                spans.append((o, s))
+                controls.append(delta)
+            else:
+                w.feed(delta)
         o += s
     if o != total:
         raise RuntimeError(f"delta size mismatch: {o} vs {total}")
