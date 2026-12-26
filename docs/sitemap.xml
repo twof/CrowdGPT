@@ -19,6 +19,7 @@
 <url><loc>https://www.crowdgpt.net/docs/settings/</loc></url>
 <url><loc>https://www.crowdgpt.net/docs/command-line/</loc></url>
 <url><loc>https://www.crowdgpt.net/docs/several-gpus/</loc></url>
+<url><loc>https://www.crowdgpt.net/docs/engines-and-kernels/</loc></url>
 <url><loc>https://www.crowdgpt.net/docs/docker/</loc></url>
 <url><loc>https://www.crowdgpt.net/docs/accounts/</loc></url>
 <url><loc>https://www.crowdgpt.net/docs/updates/</loc></url>
@@ -60,6 +61,7 @@
 <url><loc>https://www.crowdgpt.net/pt/docs/settings/</loc></url>
 <url><loc>https://www.crowdgpt.net/pt/docs/command-line/</loc></url>
 <url><loc>https://www.crowdgpt.net/pt/docs/several-gpus/</loc></url>
+<url><loc>https://www.crowdgpt.net/pt/docs/engines-and-kernels/</loc></url>
 <url><loc>https://www.crowdgpt.net/pt/docs/docker/</loc></url>
 <url><loc>https://www.crowdgpt.net/pt/docs/accounts/</loc></url>
 <url><loc>https://www.crowdgpt.net/pt/docs/updates/</loc></url>
@@ -101,6 +103,7 @@
 <url><loc>https://www.crowdgpt.net/es/docs/settings/</loc></url>
 <url><loc>https://www.crowdgpt.net/es/docs/command-line/</loc></url>
 <url><loc>https://www.crowdgpt.net/es/docs/several-gpus/</loc></url>
+<url><loc>https://www.crowdgpt.net/es/docs/engines-and-kernels/</loc></url>
 <url><loc>https://www.crowdgpt.net/es/docs/docker/</loc></url>
 <url><loc>https://www.crowdgpt.net/es/docs/accounts/</loc></url>
 <url><loc>https://www.crowdgpt.net/es/docs/updates/</loc></url>
@@ -142,6 +145,7 @@
 <url><loc>https://www.crowdgpt.net/fr/docs/settings/</loc></url>
 <url><loc>https://www.crowdgpt.net/fr/docs/command-line/</loc></url>
 <url><loc>https://www.crowdgpt.net/fr/docs/several-gpus/</loc></url>
+<url><loc>https://www.crowdgpt.net/fr/docs/engines-and-kernels/</loc></url>
 <url><loc>https://www.crowdgpt.net/fr/docs/docker/</loc></url>
 <url><loc>https://www.crowdgpt.net/fr/docs/accounts/</loc></url>
 <url><loc>https://www.crowdgpt.net/fr/docs/updates/</loc></url>
@@ -183,6 +187,7 @@
 <url><loc>https://www.crowdgpt.net/de/docs/settings/</loc></url>
 <url><loc>https://www.crowdgpt.net/de/docs/command-line/</loc></url>
 <url><loc>https://www.crowdgpt.net/de/docs/several-gpus/</loc></url>
+<url><loc>https://www.crowdgpt.net/de/docs/engines-and-kernels/</loc></url>
 <url><loc>https://www.crowdgpt.net/de/docs/docker/</loc></url>
 <url><loc>https://www.crowdgpt.net/de/docs/accounts/</loc></url>
 <url><loc>https://www.crowdgpt.net/de/docs/updates/</loc></url>
@@ -224,6 +229,7 @@
 <url><loc>https://www.crowdgpt.net/zh/docs/settings/</loc></url>
 <url><loc>https://www.crowdgpt.net/zh/docs/command-line/</loc></url>
 <url><loc>https://www.crowdgpt.net/zh/docs/several-gpus/</loc></url>
+<url><loc>https://www.crowdgpt.net/zh/docs/engines-and-kernels/</loc></url>
 <url><loc>https://www.crowdgpt.net/zh/docs/docker/</loc></url>
 <url><loc>https://www.crowdgpt.net/zh/docs/accounts/</loc></url>
 <url><loc>https://www.crowdgpt.net/zh/docs/updates/</loc></url>
@@ -265,6 +271,7 @@
 <url><loc>https://www.crowdgpt.net/ja/docs/settings/</loc></url>
 <url><loc>https://www.crowdgpt.net/ja/docs/command-line/</loc></url>
 <url><loc>https://www.crowdgpt.net/ja/docs/several-gpus/</loc></url>
+<url><loc>https://www.crowdgpt.net/ja/docs/engines-and-kernels/</loc></url>
 <url><loc>https://www.crowdgpt.net/ja/docs/docker/</loc></url>
 <url><loc>https://www.crowdgpt.net/ja/docs/accounts/</loc></url>
 <url><loc>https://www.crowdgpt.net/ja/docs/updates/</loc></url>
