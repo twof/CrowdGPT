@@ -31,7 +31,16 @@ def _apply_gtk_icon_list():
         GLib.idle_add(_set)
     except Exception: pass
 
-def startup():
+def _on_wayland():
+    """Linux under Wayland, unless the toolkit was told to run through XWayland."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if os.environ.get("QT_QPA_PLATFORM", "").split(";")[0].strip() == "xcb" or os.environ.get("GDK_BACKEND", "").split(",")[0].strip() == "x11":
+        return False
+    return os.environ.get("XDG_SESSION_TYPE") == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+
+
+def _size_and_centre():
     try:
         scr = webviewlib.webview.screens[0]; aw, ah = scr.width, scr.height
         w = max(480, min(1040, int(aw * 0.80))); h = max(360, min(800, int(ah * 0.80)))
@@ -40,6 +49,14 @@ def startup():
         webviewlib.webview.windows[0].move(max(0, (aw - w) // 2), max(0, (ah - h) // 2))
     except Exception:
         pass
+
+
+def startup():
+    # Wayland gives the window its size and place. A tiling compositor such as Hyprland tiles it to the
+    # screen, and a resize here made Qt draw at 1040x800 inside the bigger tile, leaving the rest empty.
+    # move() is ignored there anyway.
+    if not _on_wayland():
+        _size_and_centre()
     if sys.platform == "win32":
         try:
             win_icon.apply_windows_icon(webviewlib.webview.windows[0] if webviewlib.webview.windows else None)
