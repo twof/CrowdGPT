@@ -457,6 +457,7 @@ class FlashAvailabilityTest(unittest.TestCase):
         api.repo_dir = Path("/tmp")
         api.log = lambda *a, **k: None
         api._rocminfo_out = ""
+        api._burn_available_cache = True   # the Burn binary check is covered in test_installer_flash_binary
         return api
 
     def test_darwin_is_supported(self):
@@ -481,7 +482,8 @@ class FlashAvailabilityTest(unittest.TestCase):
 
     def test_windows_old_amd_full_is_unavailable(self):
         api = self._api("Windows")
-        with mock.patch.object(api, "_wmi_gpu_names", return_value=["AMD Radeon HD 7800"]), \
+        with mock.patch.object(api, "_find_nvidia_smi", return_value=None), \
+             mock.patch.object(api, "_wmi_gpu_names", return_value=["AMD Radeon HD 7800"]), \
              mock.patch.object(api, "_detect_amd_rocm_target", return_value=None):
             self.assertFalse(api._amd_rocm_supported())
 
@@ -610,6 +612,7 @@ class EverythingModeTest(unittest.TestCase):
         api.install_requirements = lambda: events.append("reqs")
         api.install_extras = lambda: events.append("extras")
         api.install_burn = lambda: events.append("burn")
+        api._burn_available_cache = True
         api.install_webview_for_client = lambda: events.append("webview")
         api._promote_venv = lambda: events.append("promote")
         api.install_integration = lambda: events.append("integrate")
