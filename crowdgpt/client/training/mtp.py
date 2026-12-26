@@ -54,6 +54,8 @@ class MTPConfig:
             raise ValueError(f"MTP needs 1..{MAX_TOKENS} extra depths, got {self.tokens}")
         if not (0.0 <= float(self.weight) <= 10.0):
             raise ValueError(f"MTP weight must be in [0, 10], got {self.weight}")
+        if int(self.loss_chunk) < 1:
+            raise ValueError(f"MTP loss_chunk must be >= 1, got {self.loss_chunk}")
 
 
 def attach(model, cfg: MTPConfig = MTPConfig()):
@@ -98,15 +100,35 @@ def mtp_loss(model, x, y, cfg: MTPConfig = MTPConfig(), *, hidden=None):
     if hidden is None:
         hidden = model.ln_f(model.run_blocks(model.embed(x)))
     vocab = int(model.head_weight().shape[0])
+    step = max(1, int(cfg.loss_chunk))
     total = None
     used = 0
+    seq_len = int(y.shape[1])
     for depth in range(1, int(cfg.tokens) + 1):
-        if y.shape[1] <= depth:
+        t_eff = seq_len - depth
+        if t_eff <= 0:
             continue
         # position t predicts y[t + depth]; the main head owns depth 0.
-        logits = predict_logits(model, hidden, depth)[:, : y.shape[1] - depth, :]
-        target = y[:, depth:].to(logits.device)
-        loss_k = F.cross_entropy(logits.reshape(-1, vocab), target.reshape(-1))
+        depth_sum = None
+        valid = 0
+        for i in range(0, t_eff, step):
+            end = min(t_eff, i + step)
+            h_slice = hidden[:, i:end, :]
+            logits = predict_logits(model, h_slice, depth)
+            # Tolerate test stubs that return a full-sequence tensor regardless of slice width.
+            if logits.shape[1] != (end - i):
+                logits = logits[:, i:end, :]
+            target = y[:, i + depth : end + depth].to(logits.device)
+            chunk_loss = F.cross_entropy(
+                logits.float().reshape(-1, vocab),
+                target.reshape(-1),
+                reduction="sum",
+            )
+            depth_sum = chunk_loss if depth_sum is None else depth_sum + chunk_loss
+            valid += int((target != -100).sum().item())
+        if depth_sum is None or valid == 0:
+            continue
+        loss_k = depth_sum / valid
         total = loss_k if total is None else total + loss_k
         used += 1
     if total is None:                       # batch shorter than the deepest shift

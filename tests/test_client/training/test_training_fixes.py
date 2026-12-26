@@ -85,7 +85,7 @@ class ClientSourceContractTests(unittest.TestCase):
 
     def test_mtp_receives_loss_scale(self):
         self.assertIn("_add_mtp(model, lo, x, y, loss_scale=ls)", self.client_src)
-        self.assertIn("y[:, depth:].to(logits.device)", self.mtp_src)
+        self.assertIn("y[:, i + depth : end + depth].to(logits.device)", self.mtp_src)
 
     def test_offload_adamw_syncs_projected_wte(self):
         self.assertIn("def sync_param(self, param):", self.client_src)

@@ -112,7 +112,7 @@ def dust_step(model, x, y, *, cfg: DustConfig = DustConfig(), step: int = 0, los
     if not layers:
         raise DustError("model has no nn.Linear layers to perturb")
     loss_fn = loss_fn or (lambda logits, tgt: F.cross_entropy(
-        logits[:, :-1].float().reshape(-1, logits.shape[-1]), tgt[:, :-1].reshape(-1)))
+        logits.float().reshape(-1, logits.shape[-1]), tgt.to(logits.device).reshape(-1)))
     rows, seq = x.shape[0], x.shape[1]
 
     clean = 0.0

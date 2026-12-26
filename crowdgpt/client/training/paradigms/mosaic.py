@@ -254,15 +254,22 @@ def local_delta(model, *, slices: list[tuple[int, int]], k: int, x, y, steps: in
         with torch.no_grad():
             h0 = model.run_blocks(model.embed(x_s), 0, lo_f)
         h = model.run_blocks(h0, lo_f, hi_f)
+        y_dev = y_s.to(h.device)
         if terminal:
-            loss = chunked_solo_ce(model.ln_f(h), model.head_weight(), y_s,
+            w = model.head_weight()
+            if w.device != h.device:
+                w = w.to(h.device)
+            loss = chunked_solo_ce(model.ln_f(h), w, y_dev,
                                    pos_step=loss_chunk)
         else:
             # `h0` is a no_grad constant here (earlier slices are input, not
             # student), so the skip path can see it without reintroducing the
             # cross-module gradient the method exists to avoid.
             proj = head.project(h, z=h0) if head_skip else head.project(h)
-            loss = chunked_solo_ce(proj, model.head_weight().detach(), y_s,
+            w_bar = model.head_weight().detach()
+            if w_bar.device != proj.device:
+                w_bar = w_bar.to(proj.device)
+            loss = chunked_solo_ce(proj, w_bar, y_dev,
                                    tau=head.tau, bias=head.bias, pos_step=loss_chunk)
         loss.backward()
         torch.nn.utils.clip_grad_norm_([p for _, p in trained], 1.0)
@@ -296,12 +303,15 @@ def fit_head(model, *, slices, k: int, x, y, steps: int = 20, lr: float = 1e-2,
     with torch.no_grad():
         h0 = model.run_blocks(model.embed(x), 0, lo)
         h = model.run_blocks(h0, lo, hi)
-    opt = torch.optim.AdamW(params, betas=(0.9, 0.95), weight_decay=0.01)
+    opt = torch.optim.AdamW(params, lr=lr, betas=(0.9, 0.95), weight_decay=0.01)
     w_bar = model.head_weight().detach()
+    if w_bar.device != h.device:
+        w_bar = w_bar.to(h.device)
+    y_dev = y.to(h.device)
     loss = None
     for _ in range(int(steps)):
         opt.zero_grad(set_to_none=True)
-        loss = chunked_solo_ce(head.project(h), w_bar, y, tau=head.tau,
+        loss = chunked_solo_ce(head.project(h), w_bar, y_dev, tau=head.tau,
                                bias=head.bias, pos_step=loss_chunk)
         loss.backward()
         opt.step()
@@ -315,7 +325,7 @@ def attach(model, cfg: MosaicConfig = MosaicConfig()) -> dict:
     splits = split_layers(len(model.blocks), cfg.slices)
     dim = model.wte.weight.shape[1]
     vocab = model.wte.weight.shape[0]
-    device = model.wte.weight.device
+    device = getattr(model, "main_device", None) or model.wte.weight.device
     model.mosaic_splits = splits
     model.solo_heads = build_solo_heads(dim, vocab, len(splits),
                                         mlp=cfg.head_mlp).to(device)

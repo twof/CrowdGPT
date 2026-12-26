@@ -78,13 +78,29 @@ def select(name: str = "backprop", **kwargs) -> "Paradigm":
     return Paradigm(type=ParadigmConfig(name=name, **kwargs))
 
 
-def _ce(logits, target):
+def _ce(logits, target, *, chunk: int = 256):
     import torch
 
-    tgt = target[:, :-1].to(logits.device)
-    return torch.nn.functional.cross_entropy(
-        logits[:, :-1].float().reshape(-1, logits.shape[-1]),
-        tgt.reshape(-1))
+    tgt = target.to(logits.device)
+    vocab = logits.shape[-1]
+    if logits.dim() != 3 or int(chunk) <= 0 or logits.shape[1] <= int(chunk):
+        return torch.nn.functional.cross_entropy(
+            logits.float().reshape(-1, vocab),
+            tgt.reshape(-1))
+    step = int(chunk)
+    total = logits.new_zeros((), dtype=torch.float32)
+    valid = 0
+    for i in range(0, logits.shape[1], step):
+        l_slice = logits[:, i:i + step, :]
+        t_slice = tgt[:, i:i + step]
+        total = total + torch.nn.functional.cross_entropy(
+            l_slice.float().reshape(-1, vocab),
+            t_slice.reshape(-1),
+            reduction="sum")
+        valid += int((t_slice != -100).sum().item())
+    if valid == 0:
+        return total
+    return total / valid
 
 
 @dataclass
@@ -138,7 +154,7 @@ class Paradigm:
              loss_chunk: int = 256) -> float:
         """Run one training step; gradients are accumulated, not applied."""
         if self.name == "backprop":
-            loss = _ce(model(x), y) * loss_scale
+            loss = _ce(model(x), y, chunk=loss_chunk) * loss_scale
             loss.backward()
             return float(loss.detach())
 
@@ -161,7 +177,13 @@ class Paradigm:
                                outer_lr=self.type.mosaic_outer_lr,
                                outer_momentum=self.type.mosaic_outer_momentum)
             splits = model.mosaic_splits
-            current = {n: p.detach().clone() for n, p in model.named_parameters()}
+            # Snapshot only slice/trunk weights; local-only parameters (solo_heads, engram, mtp_projs)
+            # are never averaged by aggregate and must not be reset between slices or cloned.
+            current = {
+                n: p.detach().clone()
+                for n, p in model.named_parameters()
+                if not n.startswith(("engram.", "solo_heads.", "mtp_projs."))
+            }
             deltas = []
             for k in range(len(splits)):
                 if k > 0:
@@ -187,7 +209,15 @@ class Paradigm:
             for p in model.parameters():
                 p.grad = None
             with __import__("torch").no_grad():
-                return float(_ce(model(x), y))
+                if all(hasattr(model, a) for a in ("embed", "run_blocks", "ln_f", "head_weight")):
+                    from crowdgpt.client.training.paradigms.solo import chunked_solo_ce
+
+                    h = model.ln_f(model.run_blocks(model.embed(x)))
+                    w = model.head_weight()
+                    if w.device != h.device:
+                        w = w.to(h.device)
+                    return float(chunked_solo_ce(h, w, y.to(h.device), pos_step=loss_chunk))
+                return float(_ce(model(x), y, chunk=loss_chunk))
 
         if self.name == "dust":
             from crowdgpt.client.training.paradigms.dust import DustConfig, dust_step
@@ -200,7 +230,7 @@ class Paradigm:
 
         from crowdgpt.client.training.paradigms.relora import trainable_parameters
 
-        loss = _ce(model(x), y) * loss_scale
+        loss = _ce(model(x), y, chunk=loss_chunk) * loss_scale
         loss.backward()
         for p in model.parameters():
             if p.requires_grad and not any(p is q for q in trainable_parameters(model)):
