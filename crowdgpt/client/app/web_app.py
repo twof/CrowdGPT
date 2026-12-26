@@ -61,7 +61,8 @@ def _web_status(api, sink=None):
     return (sink and sink.last_status) or "running"
 
 # The Api methods client.html calls; nothing else on Api is reachable over HTTP.
-WEB_API_METHODS = frozenset({"get_backends", "set_gpu", "set_vram", "set_backend", "login",
+WEB_API_METHODS = frozenset({"get_backends", "set_gpu", "set_vram", "set_backend",
+                             "set_attn", "set_r9700_fla", "login",
                              "register", "login_anon", "start", "stop", "stop_after_current", "logout", "repair"})
 # Progress and decisions arrive on the authenticated event stream. Never
 # expose lab_results (it opens a browser on the machine doing the work).

@@ -5,13 +5,13 @@ import re
 
 import torch
 
-from crowdgpt.client.core import storage
+from crowdgpt.client.core import storage, training_opts
 from crowdgpt.client.device import device_state
 
 
 def configure(model, bs, sl, autocast, optim_mode, emit):
     """Apply once after compilation. The existing OOM ladder may add checkpoints again."""
-    if os.getenv("CROWDGPT_R9700_FLA") != "1" or os.getenv("CROWDGPT_DISABLE_BNB") == "1":
+    if not training_opts.effective_r9700_fla() or os.getenv("CROWDGPT_DISABLE_BNB") == "1":
         return
     if (device_state.train_backend != "ROCM" or len(storage._MULTI_GPU_INDICES) > 1
             or not getattr(model, "_is_crowd_v17", False)

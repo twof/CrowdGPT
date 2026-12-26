@@ -453,19 +453,23 @@ body.dark{--dz-shield-stroke:#2e9e4a}
 .dz-btn{background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:7px 12px;font:inherit;font-size:12.5px;cursor:pointer;white-space:nowrap}
 .dz-btn:hover{border-color:var(--border-strong);background:var(--bg-softer)}
 .dz-check{width:18px;height:18px;accent-color:var(--accent);cursor:pointer}
+.dz-check:disabled{cursor:not-allowed;opacity:.45}
 /* the overview's Network card, where the epoch map was */
 .dz-note{font-size:12px;color:var(--text-muted);padding:0 18px 14px}
 .dz-set{max-width:760px}
 .dz-field{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 18px;align-items:center;padding:13px 18px;border-top:1px solid var(--border)}
 .dz-ph+.dz-field{border-top:0;margin-top:6px}
 .dz-field[hidden]{display:none}
+.dz-field.off>div:first-child{opacity:.55}
 .dz-field b{display:block;font-weight:500;font-size:13px}
 .dz-field small{display:block;font-size:12px;color:var(--text-muted)}
+.dz-tag{display:inline-block;margin-left:6px;padding:1px 6px;border:1px solid var(--border-strong);border-radius:999px;font-size:10.5px;font-weight:600;letter-spacing:.02em;color:var(--text-dim);vertical-align:middle}
 .info-btn{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-left:5px;padding:0;border:1px solid var(--border-strong);border-radius:50%;background:var(--bg);color:var(--text-dim);font:600 10px/1 var(--sans);cursor:pointer;vertical-align:middle}
 .info-btn:hover{color:var(--accent);border-color:var(--accent)}
 .info-pop{margin-top:7px;padding:9px 11px;border:1px solid var(--border);border-radius:6px;background:var(--bg-softer);color:var(--text-dim);font-size:12px;line-height:1.5}
 .dz-field .ctl{display:flex;gap:8px;align-items:center;justify-content:flex-end}
 .dz-field .ctl select{min-width:190px}
+.dz-field .ctl select:disabled{cursor:not-allowed;opacity:.55}
 .dz-gpus{grid-column:1/-1;display:grid;gap:6px;margin-top:8px}
 .dz-gpus label{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;padding:9px 12px;border:1px solid var(--border);border-radius:6px;font-size:13px;cursor:pointer}
 .dz-gpus label:hover{border-color:var(--border-strong)}
@@ -855,6 +859,8 @@ body.dark{--dz-shield-stroke:#2e9e4a}
           <div class="dz-field" id="dz-s-gpu-row" hidden><div><b>GPUs</b><small>Tick more than one to share each task between them. Applies from the next task.</small></div>
             <div class="dz-gpus" id="gpu-select" role="group" aria-label="GPUs to train on"></div><p class="dz-gpunote" id="gpu-note" hidden></p></div>
           <div class="dz-field"><div><b>VRAM limit</b><small>Lower uses less VRAM and streams more from RAM, which is slower. Applies from the next task.</small></div><div class="ctl" id="dz-s-vram"></div></div>
+          <div class="dz-field" id="dz-s-attn-row"><div><b>Attention kernel <span class="dz-tag">Experimental</span></b><small>PyTorch attention backend. Applies from the next task.</small></div><div class="ctl"><select class="backend-select" id="attn-select" aria-label="Attention kernel" disabled><option value="auto">Auto (default)</option><option value="cudnn">cuDNN (NVIDIA — experimental)</option><option value="fastest">Fastest (benchmark)</option></select></div><p class="dz-gpunote" id="attn-note" hidden></p></div>
+          <div class="dz-field" id="dz-s-r9700-row"><div><b>R9700 BF16/FLA profile <span class="dz-tag">Experimental</span></b><small>Lowers activation checkpointing (and uses FP32 moments on non-8-bit pools) on 32 GB Radeon AI PRO R9700 GPUs. Uses ~2–3 GB more VRAM. Applies from the next task.</small></div><div class="ctl"><input type="checkbox" id="r9700-fla-toggle" class="dz-check" aria-label="R9700 BF16/FLA profile" disabled></div><p class="dz-gpunote" id="r9700-note" hidden></p></div>
         </div>
         <div class="dz-card">
           <div class="dz-ph"><h2>Appearance</h2></div>
@@ -994,7 +1000,7 @@ document.getElementById('go-to-login').addEventListener('click',e=>{e.preventDef
 function canCall(name) {
     const web = window.__CROWD_WEB__;
     if (web && !(web.methods || ['login','register','login_anon','logout','start','stop','stop_after_current',
-                                'get_backends','set_backend','set_gpu','set_vram']).includes(name)) return false;
+                                'get_backends','set_backend','set_gpu','set_vram','set_attn','set_r9700_fla']).includes(name)) return false;
     return typeof window.pywebview?.api?.[name] === 'function';
 }
 async function invokeApi(name, ...args) {
@@ -1024,8 +1030,12 @@ function showActionError(name, error) {
         document.getElementById('btn-stop').disabled = false;
         document.getElementById('btn-stop-after-current').disabled = false;
     }
-    const fieldId = {set_backend:'backend-select',set_vram:'vram-select'}[name];
+    const fieldId = {set_backend:'backend-select',set_vram:'vram-select',set_attn:'attn-select'}[name];
     if (name === 'set_gpu') drawGpus();
+    if (name === 'set_r9700_fla') {
+        const cb = document.getElementById('r9700-fla-toggle');
+        if (cb && cb.dataset.current !== undefined) cb.checked = cb.dataset.current === '1';
+    }
     if (fieldId) {
         const field = document.getElementById(fieldId);
         if (field.dataset.current !== undefined) field.value = field.dataset.current;
@@ -1049,6 +1059,71 @@ window.addEventListener('pywebviewready',()=>{
     renderFoot();
 });
 document.getElementById('vram-select').addEventListener('change',e=>{callApi('set_vram',parseFloat(e.target.value)||0)});
+let trainingOptsData=null;
+function drawTrainingOptions(data){
+    if(data)trainingOptsData=data;
+    const d=trainingOptsData;if(!d)return;
+    const aRow=document.getElementById('dz-s-attn-row'),aSel=document.getElementById('attn-select'),aNote=document.getElementById('attn-note');
+    if(aRow&&aSel&&aNote){
+        const envAttn=d.attn_env||null,cur=String(d.attn||'auto');
+        const opts=[
+            {v:'auto',l:'Auto (default)',off:false},
+            {v:'cudnn',l:d.cudnn_supported?'cuDNN (NVIDIA — experimental)':'cuDNN (NVIDIA CUDA only)',off:!d.cudnn_supported},
+            {v:'fastest',l:'Fastest (benchmark)',off:false},
+        ];
+        if(envAttn&&!opts.some(o=>o.v===envAttn))opts.push({v:envAttn,l:envAttn+' (env)',off:false});
+        aSel.innerHTML='';
+        opts.forEach(o=>{
+            const opt=document.createElement('option');
+            opt.value=o.v;opt.textContent=o.l;
+            opt.disabled=!!(o.off&&o.v!==cur);
+            if(o.v===cur)opt.selected=true;
+            aSel.appendChild(opt);
+        });
+        aSel.value=cur;aSel.dataset.current=cur;
+        aSel.disabled=!!envAttn||!d.attn_supported;
+        aRow.classList.toggle('off',!d.attn_supported&&!envAttn);
+        let msg='',warn=false;
+        if(envAttn){
+            msg='Controlled by environment variable CROWDGPT_ATTN='+envAttn+'.';
+        }else if(!d.attn_supported){
+            msg=d.attn_reason||'';
+        }else if(cur==='cudnn'&&!d.cudnn_supported){
+            msg='Saved setting is cuDNN, which requires NVIDIA CUDA (BF16/FP16) — training will fall back to Auto.';warn=true;
+        }else if(cur==='cudnn'){
+            msg='Experimental: measured +17.5% on RTX 5080, untested on other NVIDIA GPUs. Changes BF16/FP16 attention numerics and may affect speed or cross-check agreement; falls back to Auto if unsupported.';warn=true;
+        }else if(cur==='fastest'){
+            msg='Benchmarks supported PyTorch attention kernels at task setup and keeps the quickest (never picks cuDNN automatically).';
+        }else if(d.cudnn_supported){
+            msg='cuDNN is experimental (tested on RTX 5080 only; untested on other NVIDIA GPUs) and falls back to Auto if unsupported.';
+        }else{
+            msg=d.cudnn_reason||'';
+        }
+        aNote.textContent=msg;aNote.classList.toggle('warn',warn);aNote.hidden=!msg;
+    }
+    const rRow=document.getElementById('dz-s-r9700-row'),rChk=document.getElementById('r9700-fla-toggle'),rNote=document.getElementById('r9700-note');
+    if(rRow&&rChk&&rNote){
+        const envR=d.r9700_env,on=!!d.r9700_fla;
+        rChk.checked=on;rChk.dataset.current=on?'1':'0';
+        const hasEnv=envR!==null&&envR!==undefined;
+        rChk.disabled=hasEnv||!d.r9700_supported;
+        rRow.classList.toggle('off',!d.r9700_supported&&!hasEnv);
+        let msg='',warn=false;
+        if(hasEnv){
+            msg='Controlled by environment variable CROWDGPT_R9700_FLA='+(envR?'1':'0')+'.';
+        }else if(!d.r9700_supported){
+            msg=d.r9700_reason||'Requires a single 32 GB Radeon AI PRO R9700 on ROCm.';
+        }else if(on){
+            msg='Experimental: measured on one R9700 (+1.9% AdamW8bit, +8.4% AdamW32). Uses ~2–3 GB more VRAM; OOM fallback remains active.';warn=true;
+            if(d.r9700_vram_warning)msg+=' Current VRAM limit is below 28.8 GB — set VRAM limit to Auto for this profile to activate.';
+        }else if(d.r9700_vram_warning){
+            msg='Current VRAM limit is below 28.8 GB — set VRAM limit to Auto (≥ 28.8 GB) before enabling.';warn=true;
+        }
+        rNote.textContent=msg;rNote.classList.toggle('warn',warn);rNote.hidden=!msg;
+    }
+}
+document.getElementById('attn-select').addEventListener('change',e=>{callApi('set_attn',e.target.value)});
+document.getElementById('r9700-fla-toggle').addEventListener('change',e=>{callApi('set_r9700_fla',!!e.target.checked)});
 // v2.1 GPU SELECTOR
 // the GPUs to train on: one tick box per card, shown when there is more than one
 let gpuData=null;
@@ -1248,6 +1323,7 @@ else if(ev==='log'){document.getElementById('status-event').textContent=data}
 else if(ev==='backends'){const sel=document.getElementById('backend-select');sel.innerHTML='';window._currentBackend=data.current;const raw=(data.os||((navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||'')).toLowerCase();const mac=raw.includes('mac')||raw.includes('darwin');const order=mac?[{key:'burn-metal',label:'Burn (Metal)'},{key:'rs-metal',label:'crowdgpt-rs (Metal)'},{key:'mps',label:'MPS (Apple)'},{key:'cpu',label:'CPU'}]:[{key:'burn-cuda',label:'Burn (CUDA)'},{key:'burn-rocm',label:'Burn (ROCm)'},{key:'burn-vulkan',label:'Burn (Vulkan)'},{key:'rs-cuda',label:'crowdgpt-rs (CUDA)'},{key:'rs-rocm',label:'crowdgpt-rs (ROCm)'},{key:'cuda',label:'CUDA (NVIDIA)'},{key:'rocm',label:'ROCm (AMD)'},{key:'xpu',label:'XPU (Intel)'},{key:'cpu',label:'CPU'}];order.forEach(bk=>{if((bk.key.startsWith('burn-')||bk.key.startsWith('rs-'))&&!data.available[bk.key])return;const opt=document.createElement('option');opt.value=bk.key;opt.textContent=bk.label;opt.disabled=!data.available[bk.key];if(bk.key===data.current)opt.selected=true;sel.appendChild(opt)});sel.dataset.current=sel.value;sel.disabled=false}
 else if(ev==='vram'){const vs=document.getElementById('vram-select');if(vs){const vv=String(Math.round(data.current||0));vs.value=[...vs.options].some(o=>o.value===vv)?vv:'0';vs.dataset.current=vs.value}}
 else if(ev==='gpus'){gpuData=data;drawGpus()}
+else if(ev==='training_options'){drawTrainingOptions(data)}
 else if(ev==='update_policy'){_updMode=data.managed?'managed':data.mode;if(_updMode==='pending'&&canConfigureUpdates())updShowPolicy();renderFoot()}
 else if(ev==='update_available'&&canConfigureUpdates()){_updAvail=data;updShowAvail()}
 else if(ev==='repair_result'){repairResult(data)}
