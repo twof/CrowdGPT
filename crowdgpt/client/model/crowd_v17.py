@@ -11,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from crowdgpt.client.core import config, errors
 from crowdgpt.client.device import device_state, accel, memory_estimate, placement, optim_capability
-from crowdgpt.client.model import compiling, deltanet_cuda, deltanet_metal, engram_cuda, kernel_select, kernels, linear_cuda, param_layout, qk_norm_rope_cuda, rmsnorm_cuda, swiglu_cuda, swiglu_metal, transformer_block, vocab_head_cuda, vocab_head_metal
+from crowdgpt.client.model import compiling, cuda_rtc, deltanet_cuda, deltanet_metal, engram_cuda, kernel_select, kernels, linear_cuda, param_layout, qk_norm_rope_cuda, rmsnorm_cuda, swiglu_cuda, swiglu_metal, transformer_block, vocab_head_cuda, vocab_head_metal
 from crowdgpt.client.training import head_projection, saved_act_compress
 
 log = logging.getLogger("client")
