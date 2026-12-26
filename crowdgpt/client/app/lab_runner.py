@@ -15,13 +15,14 @@ import urllib.request
 import zipfile
 
 # Roll this pin only through the usual signed CrowdGPT release process.
-URL = "https://github.com/seneca-lm/seneca-lm/releases/download/lab-v1.0.0-beta.4.10/SENECA-Lab.zip"
-DIGEST = "60fdb71a7bdb2ce99eb549416bfb855be258ddba2bb4b176b312bb11e7452bbb"
+URL = "https://github.com/seneca-lm/seneca-lm/releases/download/lab-v1.0.0-beta.4.11/SENECA-Lab.zip"
+DIGEST = "ae78947a644a0cb09e6602fd4832a159c51c7b3aca8905421a04385ea2c689ad"
 MAXIMUM = 8 * 1024**2
 ASYNC = ("pilot", "pilot_direct", "pilot_optimize")
 MODES = ("speed", *ASYNC, "receipt", "reference")
 EVENTS = ("setup", "download", "stage", "progress", "result", "skipped", "submitted", "full_checks", "upload",
           "offer","installing","torch_only","recommended","checks","checks_unavailable","no_runtime",
+          "encode_failed",
           "session", "verification", "finishing", "paused", "enrollment_limit",
           "incomplete", "saved", "done", "cancelled", "unavailable", "profile_failed", "failed")
 
@@ -258,6 +259,8 @@ def run(mode, minutes, cancel, notify, vram_gb=0, replies=None, repeat=False):
                     return last[0]
                 if proc.returncode==0 and last and last[0] in ("done","saved","paused"):
                     return last[0]
+                if proc.returncode==3 and last and last[0]=="encode_failed":
+                    return "encode_failed"
                 return "failed"
     except InterruptedError:
         return "cancelled" if cancel.is_set() else "limit"

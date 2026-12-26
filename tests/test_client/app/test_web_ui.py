@@ -461,7 +461,7 @@ $('lab-async').checked = true;
 labOptions();
 assert(!$('lab-consent-label').hidden && $('lab-run').disabled);
 const terms = $('lab-sharing').textContent + $('lab-data').textContent;
-for (const limit of ['Diagnostics stay local', '3 × 40', '14 GiB', '340 MB', '11.3 GB']) assert(terms.includes(limit));
+for (const limit of ['Diagnostics stay local', '3 × 40', '14 GiB', '340 MB', '11.3 GB', '12 GiB free system RAM']) assert(terms.includes(limit));
 assert.match($('lab-details').textContent,/second GPU/);
 assert.match($('lab-startup-note').textContent,/16-microstep/);
 $('lab-startup').value='pilot_optimize';
@@ -471,6 +471,7 @@ $('lab-consent').checked = true;
 labOptions();
 assert(!$('lab-run').disabled);
 for(const [phase,total,label] of [['baseline',32,'Original memory plan'],['candidate',32,'Alternative memory plan'],
+                                  ['host_adam',40,'Async (retry with FP32 Adam in system RAM)'],
                                   ['tuned',40,'Async (tuned)'],['fallback',40,'Async (retry on original plan)']]){
     labEvent({event:'stage', total, busy:true, case:'fla-tuned', phase});
     assert($('lab-stage').textContent.startsWith(label));

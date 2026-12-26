@@ -41,6 +41,21 @@ class LabTests(unittest.TestCase):
             worker.join(3)
             self.assertFalse(worker.is_alive())
 
+    def test_encoding_failure_survives_worker_exit_and_status_replay(self):
+        self.api.start = mock.Mock()
+        def fake(mode,minutes,cancel,notify,**kwargs):
+            event = lab_runner.message(b'LAB {"event":"encode_failed","path":"private"}')
+            self.assertEqual(event, {"event":"encode_failed"})
+            notify(event)
+            return event["event"]
+        self.run_lab.side_effect = fake
+        self.api.lab_queue('pilot','now',60,False,True)
+        self.wait()
+        self.api.lab_status()
+        self.assertEqual(self.api.emit.call_args.args[1]['event'],'encode_failed')
+        self.assertFalse(self.job.state['busy'])
+        self.api.start.assert_not_called()
+
     def test_retry_deadline_survives_worker_exit_and_status_replay(self):
         self.api.start = mock.Mock()
         def fake(mode,minutes,cancel,notify,**kwargs):
