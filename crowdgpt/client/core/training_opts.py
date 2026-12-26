@@ -1,4 +1,4 @@
-"""Persisted opt-in training optimizations (attention kernel and R9700 FLA profile)."""
+"""Persisted opt-in training optimizations (attention kernel, R9700 FLA profile, custom CUDA kernels)."""
 import json
 import logging
 import os
@@ -15,6 +15,14 @@ _R9700_MIN_VRAM_GB = 29.5
 _R9700_MIN_BUDGET_GB = 28.8
 _LOCK = threading.Lock()
 _UNSET = object()
+_SAVED_CUDA_KERNELS = False
+
+
+def _parse_bool_env(name):
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return None
+    return raw in ("1", "true", "yes", "on")
 
 
 def opts_file():
@@ -28,26 +36,36 @@ def normalize_attn(value):
 
 def load():
     """Saved opt-in training options; defaults when missing or unreadable."""
+    global _SAVED_CUDA_KERNELS
     try:
         raw = json.loads(opts_file().read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
-            return {"attn": "auto", "r9700_fla": False}
+            _SAVED_CUDA_KERNELS = False
+            return {"attn": "auto", "r9700_fla": False, "cuda_kernels": False}
+        cuda_k = bool(raw.get("cuda_kernels", False))
+        _SAVED_CUDA_KERNELS = cuda_k
         return {
             "attn": normalize_attn(raw.get("attn")),
             "r9700_fla": bool(raw.get("r9700_fla", False)),
+            "cuda_kernels": cuda_k,
         }
     except Exception:
-        return {"attn": "auto", "r9700_fla": False}
+        _SAVED_CUDA_KERNELS = False
+        return {"attn": "auto", "r9700_fla": False, "cuda_kernels": False}
 
 
-def save(*, attn=_UNSET, r9700_fla=_UNSET):
-    """Persist one or both training options atomically and return the saved dict."""
+def save(*, attn=_UNSET, r9700_fla=_UNSET, cuda_kernels=_UNSET):
+    """Persist one or more training options atomically and return the saved dict."""
+    global _SAVED_CUDA_KERNELS
     with _LOCK:
         cur = load()
         if attn is not _UNSET:
             cur["attn"] = normalize_attn(attn)
         if r9700_fla is not _UNSET:
             cur["r9700_fla"] = bool(r9700_fla)
+        if cuda_kernels is not _UNSET:
+            cur["cuda_kernels"] = bool(cuda_kernels)
+        _SAVED_CUDA_KERNELS = bool(cur["cuda_kernels"])
         try:
             storage._write_private(opts_file(), json.dumps(cur))
         except OSError as exc:
@@ -62,6 +80,7 @@ def env_overrides():
     return {
         "attn": raw_attn or None,
         "r9700_fla": (raw_r9700 == "1") if raw_r9700 else None,
+        "cuda_kernels": _parse_bool_env("CROWDGPT_CUDA_KERNELS"),
     }
 
 
@@ -81,6 +100,15 @@ def effective_r9700_fla(saved=None):
         return raw == "1"
     opts = load() if saved is None else saved
     return bool(opts.get("r9700_fla", False))
+
+
+def effective_cuda_kernels(saved=None):
+    """Whether experimental custom CUDA/PTX kernels are enabled: CROWDGPT_CUDA_KERNELS env beats UI choice."""
+    env = _parse_bool_env("CROWDGPT_CUDA_KERNELS")
+    if env is not None:
+        return env
+    opts = load() if saved is None else saved
+    return bool(opts.get("cuda_kernels", False))
 
 
 def _r9700_gpu_compat(gpus, selected_gpus=None):
@@ -109,6 +137,7 @@ def event_payload(*, available=None, selected_backend="auto", gpus=None,
     env = env_overrides()
     eff_attn = effective_attn(saved)
     eff_r9700 = effective_r9700_fla(saved)
+    eff_cuda_kernels = effective_cuda_kernels(saved)
 
     avail = dict(available or {})
     sel = str(selected_backend or "auto").strip().lower()
@@ -127,6 +156,8 @@ def event_payload(*, available=None, selected_backend="auto", gpus=None,
         cudnn_reason = "Detecting hardware…"
         r9700_supported = False
         r9700_reason = "Detecting hardware…"
+        cuda_kernels_supported = False
+        cuda_kernels_reason = "Detecting hardware…"
     elif native:
         attn_supported = False
         attn_reason = "Not used by the Burn/Rust backend (PyTorch only)."
@@ -134,11 +165,18 @@ def event_payload(*, available=None, selected_backend="auto", gpus=None,
         cudnn_reason = "Not used by the Burn/Rust backend (PyTorch only)."
         r9700_supported = False
         r9700_reason = "Not used by the Burn/Rust backend (PyTorch ROCm only)."
+        cuda_kernels_supported = False
+        cuda_kernels_reason = "Not used by the Burn/Rust backend (PyTorch CUDA only)."
     else:
         attn_supported = True
         attn_reason = ""
         cudnn_supported = eff_be == "cuda" and bool(avail.get("cuda"))
         cudnn_reason = "" if cudnn_supported else "cuDNN requires NVIDIA CUDA (BF16/FP16) with the PyTorch backend."
+        cuda_kernels_supported = eff_be == "cuda" and bool(avail.get("cuda"))
+        cuda_kernels_reason = (
+            "" if cuda_kernels_supported
+            else "Requires NVIDIA CUDA (compute capability 6.0+) with the PyTorch backend."
+        )
         if os.getenv("CROWDGPT_DISABLE_BNB") == "1":
             r9700_supported = False
             r9700_reason = "Disabled because CROWDGPT_DISABLE_BNB=1 is set."
@@ -168,5 +206,10 @@ def event_payload(*, available=None, selected_backend="auto", gpus=None,
         "r9700_supported": r9700_supported,
         "r9700_reason": r9700_reason,
         "r9700_vram_warning": r9700_vram_warning,
+        "cuda_kernels": eff_cuda_kernels,
+        "saved_cuda_kernels": saved["cuda_kernels"],
+        "cuda_kernels_env": env["cuda_kernels"],
+        "cuda_kernels_supported": cuda_kernels_supported,
+        "cuda_kernels_reason": cuda_kernels_reason,
         "probing": bool(probing),
     }

@@ -102,6 +102,18 @@ class DeviceSettings:
         self.emit('log', f"R9700 BF16/FLA profile: {'On' if on else 'Off'}" + (" (applies from the next round)" if busy else ""))
         self._emit_training_options()
 
+    def set_cuda_kernels(self, enabled):
+        env = training_opts.env_overrides()["cuda_kernels"]
+        if env is not None:
+            self.emit('log', f"Custom CUDA kernels are controlled by CROWDGPT_CUDA_KERNELS={'1' if env else '0'}; unset it to change from Settings.")
+            self._emit_training_options()
+            return
+        on = bool(enabled)
+        training_opts.save(cuda_kernels=on)
+        busy = self.thread is not None and self.thread.is_alive()
+        self.emit('log', f"Custom CUDA kernels: {'On' if on else 'Off'}" + (" (applies from the next round)" if busy else ""))
+        self._emit_training_options()
+
     def set_backend(self, backend_name):
         was = self.selected_backend
         self.selected_backend = backend_name
