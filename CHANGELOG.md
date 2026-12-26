@@ -4,6 +4,19 @@ Every version of the CrowdGPT client, newest first, as shown on https://www.crow
 Notes for the next version go in changes/next/ (see changes/README.md) and are moved here when a
 release is signed. The format follows Keep a Changelog 1.1.0, with New in place of Added.
 
+## 4.59 - 2026-12-26
+
+### New
+- Added Settings → Training controls for the experimental attention kernel (`Auto` / `cuDNN` / `Fastest`) and the 32 GB Radeon AI PRO R9700 BF16/FLA profile, disabled automatically on incompatible hardware and overridden by `CROWDGPT_ATTN` / `CROWDGPT_R9700_FLA` when set in the environment (#532).
+- SENECA Lab checks for signed updates when you start a test. If an update fails verification or cannot start, the Lab uses a previously verified version and shows which version is running (#542).
+
+### Changed
+- Release 4.59.
+
+### Fixed
+- SENECA Lab shows download progress, speed and estimated time remaining for model files, training samples and Async updates. A failed Async block now reports the cause when available instead of asking you to repeat GPU tuning (#533).
+- SENECA Lab can now retry an Async block with higher precision if an update exceeds the numeric limit. If encoding fails, the Lab keeps your GPU profile and points you to the log (#541).
+
 ## 4.58 - 2026-12-26
 
 ### New
