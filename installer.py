@@ -1916,6 +1916,9 @@ class InstallerAPI:
         return bool(which("rocminfo") or Path("/dev/kfd").exists())
 
     def _flash_supported(self):
+        return self._flash_gpu_supported() and self._burn_binary_available()
+
+    def _flash_gpu_supported(self):
         if self.os_name == "Darwin":
             return True
         if self.os_name == "Windows":
@@ -1931,8 +1934,15 @@ class InstallerAPI:
         return False
 
     def _amd_rocm_supported(self):
+        # An NVIDIA card trains on CUDA whatever else is in the machine, such as a Ryzen's integrated Radeon.
+        if self.os_name == "Windows" and self._find_nvidia_smi():
+            return True
+        if self.os_name == "Linux" and which("nvidia-smi"):
+            return True
         if self.os_name == "Windows":
             names = self._wmi_gpu_names()
+            if any(any(k in n.lower() for k in ("nvidia", "geforce", "quadro", "tesla", "rtx")) for n in names):
+                return True
             amd = [n for n in names if any(k in n.lower() for k in ("amd", "radeon", "ati "))]
             if not amd:
                 return True
@@ -2394,7 +2404,8 @@ class InstallerAPI:
             _begin("reqs");   self.subtitle(self._t("sub_reqs"));   self.install_requirements(); _end("reqs")
             _begin("extras"); self.subtitle(self._t("sub_extras")); self.install_extras();       _end("extras")
             if everything:
-                _begin("burn"); self.subtitle(self._t("sub_burn")); self.install_burn(); _end("burn", "Rust Burn")
+                _begin("burn"); self.subtitle(self._t("sub_burn"))
+                _end("burn", "Rust Burn" if self._install_burn_if_published() else "skipped")
 
         if self.headless:
             _begin("webview"); self.log("Headless install: skipping GUI backend.", "ok"); _end("webview", "skipped")
@@ -3408,6 +3419,43 @@ class InstallerAPI:
             urls.append(override)
         urls.append(f"{BURN_DOWNLOAD_URL}/{self._burn_asset_name()}")
         return urls
+
+    def _burn_asset_published(self):
+        """False only when GitHub answers 404 for this platform's Burn asset. Network trouble is not
+        taken as an answer, so an offline check never hides Flash."""
+        req = urllib.request.Request(f"{BURN_DOWNLOAD_URL}/{self._burn_asset_name()}", method="HEAD",
+                                     headers={"User-Agent": "CrowdGPT-Installer/1.0"})
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None   # the release answers 302 to the real file, which is enough to know it exists
+
+        try:
+            urllib.request.build_opener(_NoRedirect).open(req, timeout=8).close()
+        except urllib.error.HTTPError as exc:
+            return exc.code != 404
+        except Exception:
+            return True
+        return True
+
+    def _burn_binary_available(self):
+        """A Burn binary can be installed here: a local one, a CROWDGPT_BURN_URL, or a published asset."""
+        cached = getattr(self, "_burn_available_cache", None)
+        if cached is None:
+            cached = (self._find_local_burn_bin() is not None
+                      or bool(os.environ.get("CROWDGPT_BURN_URL", "").strip())
+                      or self._burn_asset_published())
+            self._burn_available_cache = cached
+        return cached
+
+    def _install_burn_if_published(self):
+        """Everything mode: Burn is the extra, so a platform without a Burn binary keeps the PyTorch install."""
+        if not self._burn_binary_available():
+            self.log(f"No Burn trainer is published for this system yet ({self._burn_asset_name()}), skipping it. "
+                     "The PyTorch trainer is installed.", "warn")
+            return False
+        self.install_burn()
+        return True
 
     def install_burn(self):
         name = self._burn_exe_name()

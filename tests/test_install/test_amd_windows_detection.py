@@ -59,6 +59,7 @@ class WindowsAmdDetectionTest(unittest.TestCase):
     def test_standalone_without_ps1_returns_none_for_unsupported_gpu(self):
         api = self._api()
         with mock.patch.object(api, "_find_detect_amd_ps1", return_value=None), \
+             mock.patch.object(api, "_find_nvidia_smi", return_value=None), \
              mock.patch.object(api, "_wmi_gpu_names", return_value=["AMD Radeon HD 7800"]):
             self.assertIsNone(api._detect_amd_rocm_target())
             self.assertFalse(api._amd_rocm_supported())
