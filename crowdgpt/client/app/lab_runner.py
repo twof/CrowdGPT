@@ -20,10 +20,10 @@ DIGEST = "60fdb71a7bdb2ce99eb549416bfb855be258ddba2bb4b176b312bb11e7452bbb"
 MAXIMUM = 8 * 1024**2
 ASYNC = ("pilot", "pilot_direct", "pilot_optimize")
 MODES = ("speed", *ASYNC, "receipt", "reference")
-EVENTS = ("setup", "download", "stage", "progress", "result", "skipped", "submitted", "full_checks", "upload",
+EVENTS = ("setup", "download", "transfer", "stage", "progress", "result", "skipped", "submitted", "full_checks", "upload",
           "offer","installing","torch_only","recommended","checks","checks_unavailable","no_runtime",
           "session", "verification", "finishing", "paused", "enrollment_limit",
-          "incomplete", "saved", "done", "cancelled", "unavailable", "profile_failed", "failed")
+          "incomplete", "saved", "done", "cancelled", "unavailable", "profile_failed", "block_failed", "failed")
 
 
 def preferred_startup():
@@ -103,6 +103,17 @@ def message(line):
     if not isinstance(data, dict) or data.get("event") not in EVENTS:
         return None
     clean = {"event": data["event"]}
+    if data["event"] == "transfer":
+        # A snapshot plus update packets can exceed the normal 1e9 metric limit.
+        if data.get("phase") not in ("sample", "model", "updates"):
+            return None
+        fields = ("received", "size", "bps", "index", "count")
+        if not all(type(data.get(k)) is int and 0 <= data[k] <= 2**40 for k in fields):
+            return None
+        if not (data["size"] and data["received"] <= data["size"] and
+                1 <= data["index"] <= data["count"] <= 32):
+            return None
+        return {k: data[k] for k in ("event", "phase", *fields)}
     for key in ("speed","reserved","loss","steps","total","lag","weight","failed","pending","space","cosine","ratio","accepted","rejected","delayed","session","eta"):
         value = data.get(key)
         low, high = (-1,1) if key=="cosine" else (0,1e9)
@@ -203,12 +214,10 @@ def run(mode, minutes, cancel, notify, vram_gb=0, replies=None, repeat=False):
                 except OSError:
                     pass
             setup = "ask" if replies is not None and mode!="receipt" else "existing"
-            cmd = [sys.executable,"-I","-B","-u","-X","utf8"]
-            if mode == "reference":
-                cmd.extend([str(Path(__file__).with_name("lab_reference.py").resolve()), str(entry), setup])
-            else:
-                cmd.extend([str(entry), "--desktop", "pilot_receipt" if mode=="receipt" else mode,
-                            setup, "repeat-v1" if repeat else "consent-v1"])
+            bridge = Path(__file__).with_name("lab_desktop.py").resolve()
+            cmd = [sys.executable, "-I", "-B", "-u", "-X", "utf8", str(bridge), str(entry),
+                   "--desktop", "pilot_receipt" if mode == "receipt" else mode,
+                   setup, "repeat-v1" if repeat else "consent-v1"]
             with subprocess.Popen(cmd,cwd=entry.parent,env=environment(vram_gb),stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                   start_new_session=os.name!="nt",
@@ -254,7 +263,7 @@ def run(mode, minutes, cancel, notify, vram_gb=0, replies=None, repeat=False):
                     terminate(proc)
                     reader.join(timeout=3)
                 check()
-                if last and last[0] in ("unavailable","incomplete","cancelled","no_runtime","profile_failed","enrollment_limit"):
+                if last and last[0] in ("unavailable","incomplete","cancelled","no_runtime","profile_failed","block_failed","enrollment_limit"):
                     return last[0]
                 if proc.returncode==0 and last and last[0] in ("done","saved","paused"):
                     return last[0]

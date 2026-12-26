@@ -36,6 +36,9 @@ class Lab:
 
     def publish(self, event):
         with self.lock:
+            if event["event"] == self.state["event"] == "block_failed" and not self.busy():
+                # Preserve the last block's failure category on worker exit.
+                event = self.state.copy()
             if event["event"]=="enrollment_limit":
                 # The worker emits a final, non-busy event. Preserve the same
                 # deadline through that transition and Web UI replays.

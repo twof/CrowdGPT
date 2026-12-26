@@ -1,16 +1,18 @@
 """No GPU, account, coordinator or downloaded code required."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zipfile
 
 from support.stub_client import client
-from crowdgpt.client.app import web_app
+from crowdgpt.client.app import lab_desktop, web_app
 
 lab = client.jsapi.lab
 lab_runner = lab.lab_runner
@@ -55,6 +57,15 @@ class LabTests(unittest.TestCase):
         self.api.lab_status()
         self.assertEqual(self.api.emit.call_args.args[1]['retryAt'],1065)
         self.api.start.assert_not_called()
+
+    def test_async_failure_category_survives_worker_exit(self):
+        def fake(mode, minutes, cancel, notify, **kwargs):
+            notify(dict(event="block_failed", phase="grad_error"))
+            return "block_failed"
+        self.run_lab.side_effect = fake
+        self.api.lab_queue('pilot','now',60,False,True)
+        self.wait()
+        self.assertEqual(self.job.state, dict(event="block_failed", phase="grad_error", busy=False))
 
     def test_explicit_consent_and_no_public_methods(self):
         self.assertFalse(any(k.startswith('lab_') for k in web_app.WEB_API_METHODS))
@@ -207,7 +218,88 @@ class LabTests(unittest.TestCase):
         self.run_lab.assert_not_called()
 
 
+class TransferTests(unittest.TestCase):
+    def test_only_bounded_numeric_progress_crosses_the_bridge(self):
+        def parse(d):
+            return lab_runner.message(b'LAB '+json.dumps(d).encode())
+        row = dict(event='transfer', phase='updates', index=12, count=12,
+                   received=1200000000, size=1357878816, bps=1600000)
+        self.assertEqual(parse(dict(row, url='private', ticket='secret')), row)
+        for bad in (dict(received=-1), dict(received=row['size']+1), dict(index=13),
+                    dict(count=True), dict(phase='secret'), dict(bps=float('nan')), dict(size=2**53)):
+            self.assertIsNone(parse(dict(row, **bad)))
+
+    def test_resumed_model_and_sample_range(self):
+        events = []
+        app = SimpleNamespace(DATA_URL='sample', request=lambda *args: io.BytesIO(b'abcd'))
+        lab_desktop.observe_files(app, lambda event, **fields: events.append(fields))
+        with app.request('model', 100, 103) as stream:
+            self.assertEqual(stream.read(4), b'abcd')
+        self.assertEqual([x['received'] for x in events], [100, 104])
+        self.assertEqual(events[-1]['size'], 104)
+        with app.request('sample', 3000, 3003) as stream:
+            self.assertEqual(stream.read(5), b'abcd')
+        self.assertEqual((events[-1]['phase'], events[-1]['size']), ('sample', 4))
+
+    def test_cached_snapshot_and_partial_update_do_not_inflate_speed(self):
+        events = []
+        def request(path, *args, **kwargs):
+            clock.return_value += 2
+            return b'abcd'
+        def history(folder, ticket, assignment, check):
+            self.assertEqual(client.request('receipt', ticket), b'abcd')
+            self.assertFalse(events)
+            self.assertEqual(client.request('packet/17/4', ticket, length=4), b'abcd')
+            check()
+        client = SimpleNamespace(history=history, request=request)
+        lab_desktop.observe_history(client, lambda event, **fields: events.append(fields))
+        assignment = dict(snapshot=dict(version=16, size=2000000000),
+                          history=[dict(version=17, size=8)])
+        with mock.patch.object(lab_desktop.time, 'monotonic', return_value=0) as clock:
+            with self.assertRaises(InterruptedError):
+                client.history(None, 'private', assignment, mock.Mock(side_effect=InterruptedError))
+        self.assertIs(client.request, request)
+        self.assertEqual(events[0]['received'], 2000000004)
+        self.assertEqual(events[-1], dict(phase='updates', index=2, count=2,
+                                          received=2000000008, size=2000000008, bps=2))
+
+
 class RunnerTests(unittest.TestCase):
+    @staticmethod
+    def desktop_entry(script):
+        """Run the pipe fixtures as desktop.main inside the isolated bridge."""
+        entry = script.with_name('start.py')
+        entry.write_text(
+            "import sys, pathlib\nsys.path.insert(0,str(pathlib.Path(__file__).parent))\n"
+            "def check_kit(): pass\nrequest=None\n"
+            "def invoke(status, **kw): return dict(status=status)\n", encoding="ascii")
+        entry.with_name('desktop.py').write_text(
+            "import json,runpy\n"
+            "def event(name,**kw): print('LAB '+json.dumps(dict(event=name,**kw)))\n"
+            "def main(app,args): runpy.run_path('child.py',init_globals={'app':app})\n",
+            encoding="ascii")
+        entry.with_name('full_client.py').write_text("history=None\n", encoding="ascii")
+        return entry
+
+    def test_async_block_failure_after_download_is_not_a_tuning_prompt(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            script = root/'child.py'
+            script.write_text(
+                "import desktop\n"
+                "app.invoke('failed',relay=None)\n"
+                "desktop.event('profile_failed')\n"
+                "app.invoke('oom',relay=True)\n"
+                "app.invoke('runtime_exit',relay=True)\n"
+                "desktop.event('profile_failed')\n", encoding='ascii')
+            events = []
+            with mock.patch.object(Path, 'home', return_value=root), \
+                    mock.patch.object(lab_runner, 'package', return_value=self.desktop_entry(script)):
+                outcome = lab_runner.run('pilot_optimize', 1, threading.Event(), events.append)
+            self.assertEqual(outcome, 'block_failed')
+            self.assertEqual(events, [dict(event='profile_failed'),
+                                      dict(event='block_failed', phase='runtime_exit')])
+
     def test_async_startup_reaches_the_pinned_launcher(self):
         for mode in ('pilot','pilot_direct','pilot_optimize'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
@@ -217,7 +309,7 @@ class RunnerTests(unittest.TestCase):
                     f"import sys\nassert sys.argv[1:]==['--desktop','{mode}','existing','consent-v1']\n"
                     "print('LAB {\"event\":\"done\"}',flush=True)\n", encoding='ascii')
                 with mock.patch.object(Path,'home',return_value=root), \
-                        mock.patch.object(lab_runner,'package',return_value=script):
+                        mock.patch.object(lab_runner,'package',return_value=self.desktop_entry(script)):
                     self.assertEqual(lab_runner.run(mode,1,threading.Event(),lambda _:None),'done')
                     self.assertEqual(lab_runner.preferred_startup(),mode)
 
@@ -230,6 +322,7 @@ class RunnerTests(unittest.TestCase):
 import sys
 from pathlib import Path
 FOLDER = Path(__file__).parent
+request = None
 sys.path.insert(0, str(FOLDER))
 def check_kit():
     (FOLDER/'checked').touch()
@@ -282,7 +375,7 @@ def main(app, args):
                     f"assert os.read(0,1)=={b'y' if choice else b'n'!r}\n"
                     "print('LAB {\"event\":\"done\"}',flush=True)\n", encoding='ascii')
                 with mock.patch.object(Path,'home',return_value=root), \
-                        mock.patch.object(lab_runner,'package',return_value=script):
+                        mock.patch.object(lab_runner,'package',return_value=self.desktop_entry(script)):
                     self.assertEqual(lab_runner.run('speed',1,threading.Event(),notify,replies=replies),'done')
 
     def test_repeat_consent_and_stop_reach_child_without_eof(self):
@@ -300,7 +393,7 @@ def main(app, args):
                 "assert os.read(0,1)==b's'\n"
                 "print('LAB {\"event\":\"paused\"}',flush=True)\n", encoding='ascii')
             with mock.patch.object(Path,'home',return_value=root), \
-                    mock.patch.object(lab_runner,'package',return_value=script):
+                    mock.patch.object(lab_runner,'package',return_value=self.desktop_entry(script)):
                 result = lab_runner.run('pilot_direct',1,threading.Event(),notify,replies=replies,repeat=True)
                 self.assertEqual(result,'paused')
                 self.assertEqual(lab_runner.preferred_startup(),'pilot_direct')
@@ -358,7 +451,7 @@ def main(app, args):
                 "print('LAB {\"event\":\"cancelled\"}',flush=True)\n",
                 encoding='ascii')
             with mock.patch.object(Path,'home',return_value=folder), \
-                    mock.patch.object(lab_runner,'package',return_value=script):
+                    mock.patch.object(lab_runner,'package',return_value=self.desktop_entry(script)):
                 status = lab_runner.run('speed',1,cancel,notify)
             self.assertEqual(status,'cancelled')
             self.assertEqual(frames,['setup','cancelled'])
@@ -415,7 +508,7 @@ def main(app, args):
                     replies.put(True)
 
             with mock.patch.object(Path, 'home', return_value=folder), \
-                    mock.patch.object(lab_runner, 'package', return_value=script):
+                    mock.patch.object(lab_runner, 'package', return_value=self.desktop_entry(script)):
                 status = lab_runner.run('speed', 1, threading.Event(), notify, replies=replies)
             self.assertTrue(replies.empty())
             self.assertEqual(status, 'done')
