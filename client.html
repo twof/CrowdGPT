@@ -787,7 +787,7 @@ body.dark{--dz-shield-stroke:#2e9e4a}
       <div class="dz-page" data-page="lab" hidden>
         <div class="dz-ptitle"><div class="lab-top"><h1>SENECA Lab</h1>
           <button type="button" id="lab-results">Community results ↗</button></div>
-          <p class="dz-lead">Crowd-v1.7 tests leave community training and scores unchanged.</p></div>
+          <p class="dz-lead">Crowd-v1.7 tests leave community training and scores unchanged. <span id="lab-version"></span></p></div>
         <div id="lab-panel" class="dz-card">
           <div id="lab-config">
           <div id="lab-modes" role="radiogroup" aria-label="Choose a test" aria-describedby="lab-details">
@@ -1743,7 +1743,7 @@ drawGraph=function(){
 const PAGES=['overview','contrib','network','board','settings'];
 // The client process owns consent, execution, cancellation and accounting.
 function labMode(){return $('lab-async').checked?'pilot':'speed'}
-const labState={idle:'',idle_wait:'Waiting for an idle window',queued:'Waiting for this task to finish',starting:'Verifying test package…',
+const labState={idle:'',idle_wait:'Waiting for an idle window',queued:'Waiting for this task to finish',starting:'Checking for signed Lab updates…',
  draining:'Waiting for upload',setup:'Checking GPU, FLA and Triton…',download:'Checking model and sample…',
  offer:'Waiting for your choice',installing:'Setting up a separate SENECA environment…',torch_only:'Continuing with Torch',
  no_runtime:'No compatible GPU setup. Check your driver, BF16 support and disk space.',
@@ -1899,6 +1899,11 @@ function clearLabReadings(){
   for(const key of ['rate','memory','loss','eta'])$('lab-'+key).textContent='—';
 }
 function labEvent(d){
+  if(d.event==='lab_version'){
+    $('lab-version').textContent='Lab '+d.version+(d.fallback?' (fallback)':'');
+    return;
+  }
+  if(d.event==='starting')$('lab-version').textContent='';
   if(d.preferred&&!d.busy)labSavedMode=labPreference(d.preferred);
   if(window.__CROWD_WEB__ && d.mode){
     clearLabReadings();

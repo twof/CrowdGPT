@@ -14,7 +14,7 @@ import time
 import urllib.request
 import zipfile
 
-# Roll this pin only through the usual signed CrowdGPT release process.
+# The installer and the final fallback always use this client release's pin.
 URL = "https://github.com/seneca-lm/seneca-lm/releases/download/lab-v1.0.0-beta.4.11/SENECA-Lab.zip"
 DIGEST = "ae78947a644a0cb09e6602fd4832a159c51c7b3aca8905421a04385ea2c689ad"
 MAXIMUM = 8 * 1024**2
@@ -54,8 +54,8 @@ def environment(vram_gb=0):
     return env
 
 
-def unpack(folder, payload):
-    if len(payload) > MAXIMUM or hashlib.sha256(payload).hexdigest() != DIGEST:
+def unpack(folder, payload, digest=None):
+    if len(payload) > MAXIMUM or hashlib.sha256(payload).hexdigest() != (digest or DIGEST):
         raise ValueError("Unexpected SENECA package")
     import io
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
@@ -71,10 +71,13 @@ def unpack(folder, payload):
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("xb") as f:
                 f.write(archive.read(entry))
-    return folder / "SENECA-Lab" / "start.py"
+    entry = folder / "SENECA-Lab" / "start.py"
+    if not entry.is_file():
+        raise ValueError("Missing SENECA entry point")
+    return entry
 
 
-def package(folder, cache, check):
+def _pinned(folder, cache, check):
     path = cache / (DIGEST + ".zip")
     if path.is_file() and path.stat().st_size <= MAXIMUM:
         data = path.read_bytes()
@@ -94,6 +97,44 @@ def package(folder, cache, check):
     part = folder / "package.zip"
     part.write_bytes(data)
     part.replace(path)
+    return entry
+
+
+def _probe(entry, check):
+    """Check imports and bridge hooks before any job, prompt or submission."""
+    bridge = Path(__file__).with_name("lab_desktop.py").resolve()
+    cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(bridge), str(entry), "--check"]
+    env = dict(environment(), CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1",
+               ROCR_VISIBLE_DEVICES="-1")
+    with subprocess.Popen(cmd, cwd=entry.parent, env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          start_new_session=os.name != "nt",
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        deadline = time.monotonic() + 20
+        try:
+            while proc.poll() is None:
+                check()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("SENECA preflight timed out")
+                time.sleep(0.05)
+            if proc.returncode:
+                raise ValueError("Incompatible SENECA package")
+        finally:
+            if proc.poll() is None:
+                terminate(proc)
+
+
+def package(folder, cache, check, notify=None):
+    if notify is None:
+        # Isolated installer preload. No client imports or code execution.
+        return _pinned(folder, cache, check)
+    from crowdgpt.client.app import lab_update
+    entry, version, fallback = lab_update.select(folder, cache, check, unpack, _probe, DIGEST)
+    check()
+    if entry is None:
+        entry = _pinned(folder, cache, check)
+    check()
+    notify({"event": "lab_version", "version": version, "fallback": fallback})
     return entry
 
 
@@ -204,7 +245,7 @@ def run(mode, minutes, cancel, notify, vram_gb=0, replies=None, repeat=False):
     try:
         with tempfile.TemporaryDirectory(dir=cache, ignore_cleanup_errors=True) as tmp:
             check()
-            entry = package(Path(tmp),cache,check)
+            entry = package(Path(tmp),cache,check,notify)
             check()
             if mode in ASYNC:
                 # Only the startup profile persists. No enrollment or restart permissions.
