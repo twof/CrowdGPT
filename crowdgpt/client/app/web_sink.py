@@ -87,7 +87,7 @@ class WebSink:
     def _remember(self, ev, frame, data):
         if ev == "logged_out" or (ev == "lab" and "mode" in data):
             self._lab_results.clear()
-            for name in ("lab_job", "lab_stage", "lab_report", "lab", "lab_session", "lab_verification"):
+            for name in ("lab_job", "lab_version", "lab_stage", "lab_report", "lab", "lab_session", "lab_verification"):
                 self._state.pop(name, None)
         if ev == "lab":
             # Keep each frame in only one slot. A newer event supersedes
@@ -100,6 +100,7 @@ class WebSink:
             else:
                 group = "lab"
                 if "mode" in data: group = "lab_job"
+                elif kind == "lab_version": group = "lab_version"
                 elif kind == "session": group = "lab_session"
                 elif kind == "verification": group = "lab_verification"
                 elif kind == "stage": group = "lab_stage"

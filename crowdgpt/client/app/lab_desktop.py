@@ -1,4 +1,4 @@
-"""Isolated adapter for the pinned SENECA 4.10 desktop protocol."""
+"""Isolated adapter for the SENECA Lab desktop v1 protocol."""
 from contextlib import contextmanager
 import importlib.util
 from itertools import count
@@ -165,6 +165,14 @@ def main(entry, args):
     app.check_kit()
     import desktop
 
+    if args is None:
+        import full_client
+        hooks = (desktop.main, desktop.event, app.invoke, app.request, app.upload,
+                 full_client.history, full_client.request)
+        if not all(map(callable, hooks)) or not app.DATA_URL or not app.FOLDER:
+            raise SystemExit(2)
+        return
+
     def emit(event, **fields):
         # The model downloader prints carriage-return percentages without LF.
         print()
@@ -182,6 +190,9 @@ def main(entry, args):
 
 
 if __name__ == "__main__":
+    if sys.flags.isolated and len(sys.argv) == 3 and sys.argv[2] == "--check":
+        main(sys.argv[1], None)
+        raise SystemExit(0)
     if not sys.flags.isolated or len(sys.argv) != 6 or sys.argv[2] != "--desktop":
         raise SystemExit(2)
     sys.argv.pop(0)
