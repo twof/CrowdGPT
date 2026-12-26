@@ -1,0 +1,188 @@
+"""Isolated adapter for the pinned SENECA 4.10 desktop protocol."""
+from contextlib import contextmanager
+import importlib.util
+from itertools import count
+import sys
+import time
+from types import SimpleNamespace
+
+
+class Transfer:
+    """Track overall position, but measure only bytes fetched in this run."""
+
+    def __init__(self, emit, phase, size, count=1):
+        self.emit, self.phase, self.size, self.count = emit, phase, size, count
+        self.started = self.last = time.monotonic()
+        self.moved = self.index = 0
+
+    def update(self, index, received, delta=0):
+        self.moved += delta
+        now = time.monotonic()
+        if index == self.index and received < self.size and now - self.last < .25:
+            return
+        self.index, self.last = index, now
+        elapsed = now - self.started
+        rate = round(self.moved / elapsed) if elapsed >= .05 else 0
+        self.emit("transfer", phase=self.phase, received=received, size=self.size,
+                  bps=rate, index=index, count=self.count)
+
+
+def observe_files(app, emit):
+    """The kit checks the HTTP range and file hashes. Observe its reads only."""
+    request = app.request
+
+    @contextmanager
+    def download(url, offset, last):
+        sample = url == app.DATA_URL
+        # The sample is a byte range in a larger dataset. Only model files resume.
+        start = 0 if sample else offset
+        meter = Transfer(emit, "sample" if sample else "model", last - offset + 1 + start)
+        meter.update(1, start)
+        with request(url, offset, last) as response:
+            def read(size):
+                # The kit reads the sample in a single call, including an extra
+                # byte to detect overlong responses. Preserve that check.
+                data = bytearray()
+                while len(data) < size:
+                    chunk = response.read(min(size - len(data), 512 * 1024))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    meter.update(1, start + meter.moved + len(chunk), len(chunk))
+                return bytes(data)
+            yield SimpleNamespace(read=read)
+
+    app.request = download
+
+
+def observe_history(client, emit):
+    """Observe the validated parts of a snapshot and its ordered Async updates.
+
+    The pinned kit still owns cache checks, resume offsets, cancellation and
+    integrity checks. Only the history call uses this counter, never submissions.
+    """
+    history = client.history
+
+    def load(folder, ticket, assignment, check):
+        items = list(assignment["history"])
+        if assignment.get("snapshot"):
+            items.insert(0, assignment["snapshot"])
+        offsets = {}
+        total = 0
+        for index, item in enumerate(items, 1):
+            offsets[item["version"]] = index, total
+            total += item["size"]
+        request = client.request
+        meter = None
+
+        def part(path, *args, **kwargs):
+            nonlocal meter
+            # The receipt poller can run concurrently with the download.
+            if not path.startswith(("snapshot/", "packet/")):
+                return request(path, *args, **kwargs)
+            _, version, pos = path.split("/")
+            index, base = offsets[int(version)]
+            offset = base + int(pos)
+            if meter is None:
+                meter = Transfer(emit, "updates", total, len(items))
+            meter.update(index, offset)
+            payload = request(path, *args, **kwargs)
+            meter.update(index, offset + len(payload), len(payload))
+            return payload
+
+        client.request = part
+        try:
+            return history(folder, ticket, assignment, check)
+        finally:
+            client.request = request
+
+    client.history = load
+
+
+def observe_blocks(app, desktop):
+    """4.10 reports both calibration and block failures as profile_failed."""
+    invoke, event = app.invoke, desktop.event
+    reason = None
+
+    def run(*args, **kwargs):
+        nonlocal reason
+        reason = None
+        result = invoke(*args, **kwargs)
+        if kwargs.get("relay") is not None and isinstance(result, dict):
+            # The kit may retry with another plan. Only surface the last
+            # attempt if the kit ultimately declares the block unsuccessful.
+            status = result.get("status")
+            reason = status if status in ("oom", "low_budget", "grad_error", "kernel_fallback",
+                                          "runtime_exit", "identity_unavailable") else "unknown"
+        return result
+
+    def report(name, **fields):
+        nonlocal reason
+        if name in ("upload", "session"):
+            reason = None
+        if name == "profile_failed" and reason:
+            return event("block_failed", phase=reason)
+        return event(name, **fields)
+
+    app.invoke, desktop.event = run, report
+
+
+def study_folder(root):
+    # Never submit the standalone launcher's unfinished work or reuse its ticket.
+    # Each new consent resumes unfinished stages or starts a fresh comparison.
+    root = root / "desktop-reference"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise ValueError("Invalid reference folder")
+    for index in count(1):
+        folder = root / str(index)
+        if folder.is_symlink():
+            raise ValueError("Invalid study folder")
+        if not (folder / "received.txt").is_file():
+            return folder
+
+
+def prepare_reference(app):
+    upload = app.upload
+
+    def send(ticket, archive):
+        # Beta 4.3 writes its last upload percentage without a newline.
+        # Keep the next LAB event on a line of its own even on a retry.
+        try:
+            return upload(ticket, archive)
+        finally:
+            print(flush=True)
+
+    app.upload = send
+    app.FOLDER = study_folder(app.FOLDER)
+
+
+def main(entry, args):
+    # Only the parent supplies the entry point from the hash-checked ZIP.
+    spec = importlib.util.spec_from_file_location("seneca_entry", entry)
+    app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    app.check_kit()
+    import desktop
+
+    def emit(event, **fields):
+        # The model downloader prints carriage-return percentages without LF.
+        print()
+        desktop.event(event, **fields)
+
+    if args[0] != "pilot_receipt":
+        observe_files(app, emit)
+    if args[0] in ("pilot", "pilot_direct", "pilot_optimize"):
+        import full_client
+        observe_history(full_client, emit)
+        observe_blocks(app, desktop)
+    if args[0] == "reference":
+        prepare_reference(app)
+    desktop.main(app, args)
+
+
+if __name__ == "__main__":
+    if not sys.flags.isolated or len(sys.argv) != 6 or sys.argv[2] != "--desktop":
+        raise SystemExit(2)
+    sys.argv.pop(0)
+    main(sys.argv[0], sys.argv[2:])

@@ -595,14 +595,16 @@ body.dark{--dz-shield-stroke:#2e9e4a}
 #lab-startup-wrap label{flex:1;min-width:0}
 #lab-schedule,.lab-check{margin:12px 0 0}
 .lab-check{display:flex;gap:8px;align-items:baseline;cursor:pointer}
-.lab-check input,#lab-progress{accent-color:var(--accent)}
+.lab-check input,#lab-measure progress{accent-color:var(--accent)}
 #lab-panel input[type=checkbox]{width:15px;height:15px;flex:none;margin:2px 0 0;padding:0;align-self:flex-start}
 .lab-actions{margin-top:16px}
 #lab-status{flex:1 1 175px}
 #lab-status:empty{display:none}
 #lab-panel button:disabled{opacity:.55;cursor:default}
 #lab-run{padding:10px 18px;font-weight:600;background:var(--accent);color:var(--bg);border:none;border-radius:8px;cursor:pointer}
-#lab-progress{display:block;width:100%;height:7px;margin:12px 0}
+#lab-measure progress{display:block;width:100%;height:7px;margin:12px 0}
+#lab-transfer .lab-values{grid-template-columns:repeat(auto-fit,minmax(min(158px,100%),1fr))}
+#lab-percent{font-variant-numeric:tabular-nums}
 .lab-values{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px;margin-bottom:12px}
 .lab-values b{display:block;color:var(--text);font-size:18px;font-variant-numeric:tabular-nums}
 #lab-summary{padding:0 0 0 16px;font-variant-numeric:tabular-nums}
@@ -840,6 +842,15 @@ body.dark{--dz-shield-stroke:#2e9e4a}
           <div id="lab-session" hidden></div>
           <div id="lab-verified" role="status" hidden></div>
           <div id="lab-report" role="status" hidden><b id="lab-headline"></b><div id="lab-verdict"></div></div>
+          <div id="lab-transfer" hidden>
+            <div class="lab-top"><b id="lab-transfer-name"></b><span id="lab-percent"></span></div>
+            <progress id="lab-bytes" max="1" aria-labelledby="lab-transfer-name"></progress>
+            <div class="lab-values">
+              <span><b id="lab-received">—</b>Downloaded</span>
+              <span><b id="lab-bandwidth">—</b>Download speed</span>
+              <span><b id="lab-remaining">—</b>Download time left</span>
+            </div>
+          </div>
           <div id="lab-live" hidden>
           <div class="lab-top"><b id="lab-stage">Live measurements</b><span id="lab-steps"></span></div>
           <progress id="lab-progress" value="0" max="1" aria-label="Test progress"></progress>
@@ -1737,6 +1748,7 @@ const labState={idle:'',idle_wait:'Waiting for an idle window',queued:'Waiting f
  offer:'Waiting for your choice',installing:'Setting up a separate SENECA environment…',torch_only:'Continuing with Torch',
  no_runtime:'No compatible GPU setup. Check your driver, BF16 support and disk space.',
  profile_failed:'GPU profile failed. Try Optimize or check your VRAM limit.',
+ block_failed:'The Async block failed before upload. Check the latest SENECA run.log for details.',
  session:'Preparing Async',finishing:'Stopping after this block',paused:'Stopped at a block boundary. Reopen Async to continue.',
  enrollment_limit:'',
  stage:'Preparing GPU…',progress:'Running',result:'Stage complete',skipped:'FLA unavailable. Using Torch.',upload:'Sending update…',submitted:'Submitted for GPU review',
@@ -1781,7 +1793,7 @@ function labSessionText(fraction=0){
   info.hidden=false;
   const left=s.eta?Math.ceil(s.eta*(1-fraction/(s.total-s.steps))/60):0;
   info.textContent='Session '+s.session+' / Block '+(s.steps+1)+' of '+s.total+
-    (left>0?', ~'+left+' min of GPU time left in this session':'');
+    (left>0&&$('lab-transfer').hidden?', ~'+left+' min of GPU time left in this session':'');
 }
 function labTest(){
   return labMode()==='speed'&&$('lab-reference').checked?'reference':labMode();
@@ -1832,7 +1844,48 @@ function labOptions(){
     $('lab-repeat').checked?'repeating Async sessions':'Async session');
   $('lab-run').disabled=labBusy||(!local&&!$('lab-consent').checked);
 }
+let labTransferTimer=null;
+function labTransfer(d){
+  clearTimeout(labTransferTimer);
+  const panel=$('lab-transfer'),bar=$('lab-bytes');
+  if(!d){
+    panel.hidden=true;
+    return;
+  }
+  $('lab-live').hidden=true;
+  $('lab-measure').hidden=panel.hidden=false;
+  labSessionText();
+  const title=$('lab-transfer-name'),rate=$('lab-bandwidth'),eta=$('lab-remaining');
+  const received=$('lab-received'),percent=$('lab-percent');
+  if(d.event==='download'){
+    title.textContent=labSession?'Checking Async updates…':'Checking model and sample…';
+    $('lab-status').textContent='';
+    bar.removeAttribute('value');
+    percent.textContent='';
+    received.textContent=rate.textContent=eta.textContent='—';
+    return;
+  }
+  const name={sample:'training sample',model:'model file',updates:'Async updates'}[d.phase];
+  const left=d.size-d.received;
+  title.textContent=(left?'Downloading ':'Verifying ')+name+(d.count>1?' · File '+d.index+' of '+d.count:'');
+  $('lab-status').textContent='';
+  bar.value=d.received/d.size;
+  percent.textContent=Math.floor(100*d.received/d.size)+'%';
+  const unit=d.size>=1e9?1e9:1e6;
+  const amount=n=>(n/unit).toFixed(unit===1e9?2:1);
+  received.textContent=amount(d.received)+' / '+amount(d.size)+(unit===1e9?' GB':' MB');
+  rate.textContent=d.bps>=1e6?(d.bps/1e6).toFixed(2)+' MB/s':d.bps?Math.max(1,Math.round(d.bps/1000))+' kB/s':'—';
+  const seconds=d.bps?Math.ceil(left/d.bps):0;
+  eta.textContent=!left?'Done':!seconds?'Estimating…':seconds<60?seconds+' s':
+    seconds<3600?Math.floor(seconds/60)+' min '+seconds%60+' s':
+    Math.floor(seconds/3600)+' h '+Math.floor(seconds%3600/60)+' min';
+  if(left)labTransferTimer=setTimeout(()=>{
+    rate.textContent='—';
+    eta.textContent='Waiting for data…';
+  },15000);
+}
 function clearLabReadings(){
+  labTransfer(null);
   labWait(null);
   labTrials={};
   labSession=null;labFinishing=false;
@@ -1869,6 +1922,22 @@ function labEvent(d){
     if(d.mode==='reference')$('lab-speed').checked=true;
   }
   if(d.event!=='verification')$('lab-status').textContent=d.event==='done'&&labMode()==='pilot'?(labRefresh?'':'Uploads complete'):labState[d.event]||'';
+  if(d.event==='block_failed'){
+    const reason={
+      oom:'The GPU ran out of memory. Close other GPU apps or check the VRAM limit.',
+      low_budget:'SENECA could not set a VRAM budget. Check the memory settings.',
+      grad_error:'The gradient check failed. The block was discarded.',
+      kernel_fallback:'The requested DeltaNet kernel could not run.',
+      runtime_exit:'The GPU worker exited early. Check the latest SENECA run.log.',
+      identity_unavailable:'SENECA could not confirm the selected GPU.'
+    }[d.phase];
+    if(reason)$('lab-status').textContent='Async stopped before upload. '+reason;
+  }
+  if(d.event==='download'||d.event==='transfer')labTransfer(d);
+  else if(!$('lab-transfer').hidden&&(!labBusy||!['verification','finishing','checks_unavailable'].includes(d.event))){
+    labTransfer(null);
+    labSessionText();
+  }
   if(d.event==='session'){
     labSession={session:d.session,steps:d.steps,total:d.total,eta:d.eta};
     $('lab-measure').hidden=false;
@@ -1904,7 +1973,7 @@ function labEvent(d){
     $('lab-repeat').checked=false;
     $('lab-startup').value=labSavedMode;
     $('lab-session').hidden=true;labSession=null;labFinishing=false;
-    if(d.event==='paused'||d.event==='enrollment_limit')$('lab-live').hidden=true;
+    if(d.event==='paused'||d.event==='enrollment_limit'||d.event==='block_failed')$('lab-live').hidden=true;
     if(d.event!=='done')$('lab-eta').textContent='—';
   }
   labOptions();
