@@ -1,5 +1,5 @@
-4.57
-sha256_clientpy: 968196f6ddfed937ab575e3ab72a20ca9aaed927ed0b583ebc2adce2dbd86739
+4.58
+sha256_clientpy: f63fa7cdecba8549f2d5745e251ccef8d56a421f86fd49d27b1767de15088c85
 sha256_clienthtml: 8dcc99a4b546d2299b2a4223bc10fdbb61facce35545b729938d70b98613f016
 root: crowdgpt/client/
 file crowdgpt/__init__.py: 6eaad66fef4e3a9e3390292bba071ef5484595b99d3eee8865c8903910a0db9d
