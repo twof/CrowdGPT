@@ -11,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from crowdgpt.client.core import config, errors
 from crowdgpt.client.device import device_state, accel, memory_estimate, placement, optim_capability
-from crowdgpt.client.model import compiling, deltanet_metal, kernel_select, kernels, param_layout, swiglu_metal, transformer_block, vocab_head_metal
+from crowdgpt.client.model import compiling, deltanet_cuda, deltanet_metal, engram_cuda, kernel_select, kernels, linear_cuda, param_layout, qk_norm_rope_cuda, rmsnorm_cuda, swiglu_cuda, swiglu_metal, transformer_block, vocab_head_cuda, vocab_head_metal
 from crowdgpt.client.training import head_projection, saved_act_compress
 
 log = logging.getLogger("client")
@@ -175,7 +175,9 @@ class _v17_RMSNorm(nn.Module):
         self.eps = float(eps)
         self.weight = nn.Parameter(torch.ones(int(dim)))
 
-    def forward(self, x, scale_mod=None):
+    def forward(self, x, scale_mod=None, *, out_bf16=False):
+        if rmsnorm_cuda.can_use(x, self.weight, scale_mod):
+            return rmsnorm_cuda.forward(x, self.weight, scale_mod, self.eps, out_bf16=out_bf16)
         w = self.weight if scale_mod is None else (self.weight * (1.0 + scale_mod.reshape(-1)))
         if _V17_HAS_FUSED_RMS_NORM and x.device.type != "privateuseone":
             return F.rms_norm(x, (x.shape[-1],), w.to(x.dtype), self.eps)
@@ -546,6 +548,10 @@ class _v17_CompactEngramTable(nn.Module):
         if self.table.num_embeddings <= 1 or self.buckets <= 0:
             return torch.zeros(input_ids.shape[0], input_ids.shape[1], self.hidden_size,
                                device=self.device, dtype=target_dtype)
+        if (not kernels._torch_is_compiling()
+                and engram_cuda.can_use(self.device, self.table.weight, self.engram_dim, target_dtype)):
+            e = engram_cuda.lookup(input_ids, self.table, self.buckets, self.device, target_dtype)
+            return torch.tanh(self.gate).to(target_dtype) * self.proj(self.norm(e))
         tdev = self.table.weight.device
         ids_i64 = input_ids.detach().to(device=tdev, dtype=torch.int64)
         bsz, seqlen = ids_i64.shape
@@ -615,12 +621,18 @@ class _v17_GatedDeltaNetAttention(nn.Module):
         # Fused QKV+G and alpha+beta GEMMs (skip temp weight concat on DirectML / 2 GiB low-VRAM)
         strict_fla = (self.deltanet_kernel == "fla")
         low_mem = (h.device.type == "privateuseone") or (kernels._MX250_ATTN_DEVICE is not None and h.device == kernels._MX250_ATTN_DEVICE)
+        qkvg = ab = None
         if low_mem:
             q_raw, k_raw, v_raw, g_raw = self.q_proj(h), self.k_proj(h), self.v_proj(h), self.g_proj(h)
             a_raw, b_raw = self.alpha_proj(h), self.beta_proj(h)
         else:
-            qkvg_w = torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.g_proj.weight), dim=0)
-            qkvg = F.linear(h, qkvg_w)
+            if linear_cuda.can_use_bf16(h, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.g_proj.weight):
+                qkvg = linear_cuda.linear_cat4_bf16(
+                    h, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.g_proj.weight,
+                )
+            else:
+                qkvg_w = torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.g_proj.weight), dim=0)
+                qkvg = F.linear(h, qkvg_w)
             ab_w = torch.cat((self.alpha_proj.weight, self.beta_proj.weight), dim=0)
             ab_b = torch.cat((self.alpha_proj.bias, self.beta_proj.bias), dim=0)
             ab = F.linear(h, ab_w, ab_b)
@@ -659,6 +671,16 @@ class _v17_GatedDeltaNetAttention(nn.Module):
                 global _FLA_DELTANET_FAILED
                 _FLA_DELTANET_FAILED = True
             raise errors.CohortKernelAbort(f"Cohort requires 'fla' DeltaNet kernel, but fla is unavailable/incompatible for dtype={fla_dtype} on {h.device}; rejoining next round as 'torch'.")
+
+        # Zero-dependency CUDA/PTX chunkwise WY recurrence (v3 BF16-TC on sm_80+, v2 FP32 on sm_75/fp32)
+        if (qkvg is not None and not strict_fla
+                and deltanet_cuda.can_use(h, self.chunk_size, hd, self.o_norm.eps, self.o_norm.weight)):
+            out_dn = deltanet_cuda.forward(
+                qkvg, ab, self.o_norm.weight, self.chunk_size, nh, hd, out_dtype=orig_dtype,
+            )
+            if linear_cuda.can_use_bf16(out_dn, self.proj.weight):
+                return linear_cuda.linear1_bf16(out_dn, self.proj.weight)
+            return self.proj(out_dn)
 
         # Universal deterministic pure-PyTorch chunkwise WY recurrence (FP32 internal state)
         q = F.normalize(q_raw.view(b, t, nh, hd).transpose(1, 2).float(), p=2, dim=-1, eps=1e-6)
@@ -775,31 +797,57 @@ class _v17_Block(nn.Module):
         self.down_proj = nn.Linear(h_mlp, d, bias=False)
 
     def forward(self, x, cos, sin, loop_idx=-1, v0=None, return_v=False):
+        want_bf16 = (
+            x.device.type == "cuda"
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        )
         s1 = self.loop_film_attn[loop_idx] if (self.loop_film_attn is not None and loop_idx >= 0) else None
-        h = self.norm1(x, scale_mod=s1)
+        h = self.norm1(x, scale_mod=s1, out_bf16=want_bf16)
         v_raw = None
 
         if self.use_deltanet:
-            x = x + self.deltanet(h)
+            sub_out = self.deltanet(h)
         else:
             b, t, _ = h.shape
             low_mem = (h.device.type == "privateuseone") or (kernels._MX250_ATTN_DEVICE is not None and h.device == kernels._MX250_ATTN_DEVICE)
+            qkv = None
             if low_mem:
                 q, k, v = self.q_proj(h), self.k_proj(h), self.v_proj(h)
+            elif linear_cuda.can_use_bf16(h, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight):
+                qkv = linear_cuda.linear_cat3_bf16(h, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
             else:
                 qkv_w = torch.cat((self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0)
-                q, k, v = F.linear(h, qkv_w).split((self.q_dim, self.kv_dim, self.kv_dim), dim=-1)
-            q = q.view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
-            k = k.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            v = v.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            if self.q_norm is not None:
-                q = self.q_norm(q)
-                k = self.k_norm(k)
-            q = _v17_apply_rope(q, cos, sin, pos_offset=0)
-            k = _v17_apply_rope(k, cos, sin, pos_offset=0)
+                qkv = F.linear(h, qkv_w)
+            want_vres = (not return_v) and (self.v_res_alpha is not None) and (v0 is not None)
+            vres_fused = False
+            if (qkv is not None
+                    and qk_norm_rope_cuda.can_use(
+                        qkv, self.q_norm, self.k_norm, self.num_heads, self.num_kv_heads, self.head_dim,
+                        v0=v0 if want_vres else None,
+                        v_res_alpha=self.v_res_alpha if want_vres else None,
+                    )):
+                q, k, v = qk_norm_rope_cuda.forward(
+                    qkv, self.q_norm.weight, self.k_norm.weight, cos, sin,
+                    self.num_heads, self.num_kv_heads, self.head_dim, self.q_norm.eps,
+                    v0=v0 if want_vres else None,
+                    v_res_alpha=self.v_res_alpha if want_vres else None,
+                )
+                vres_fused = want_vres
+            else:
+                if qkv is not None:
+                    q, k, v = qkv.split((self.q_dim, self.kv_dim, self.kv_dim), dim=-1)
+                q = q.view(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+                k = k.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                v = v.view(b, t, self.num_kv_heads, self.head_dim).transpose(1, 2)
+                if self.q_norm is not None:
+                    q = self.q_norm(q)
+                    k = self.k_norm(k)
+                q = _v17_apply_rope(q, cos, sin, pos_offset=0)
+                k = _v17_apply_rope(k, cos, sin, pos_offset=0)
             if return_v:
                 v_raw = v
-            if self.v_res_alpha is not None and v0 is not None:
+            if (not vres_fused) and self.v_res_alpha is not None and v0 is not None:
                 lam = torch.sigmoid(self.v_res_alpha).to(v.dtype)
                 v = (1.0 - lam) * v + lam * v0.to(v.dtype)
             if q.dtype != v.dtype or k.dtype != v.dtype:
@@ -818,15 +866,28 @@ class _v17_Block(nn.Module):
                     if nxt is None:
                         raise
                     attn = kernels._ATTN_KERNELS[nxt](q, k, v)
-            x = x + self.o_proj(attn.transpose(1, 2).contiguous().view(b, t, self.q_dim))
+            attn_flat = attn.transpose(1, 2).contiguous().view(b, t, self.q_dim)
+            if linear_cuda.can_use_bf16(attn_flat, self.o_proj.weight):
+                sub_out = linear_cuda.linear1_bf16(attn_flat, self.o_proj.weight)
+            else:
+                sub_out = self.o_proj(attn_flat)
 
         s2 = self.loop_film_mlp[loop_idx] if (self.loop_film_mlp is not None and loop_idx >= 0) else None
-        h2 = self.norm2(x, scale_mod=s2)
+        if rmsnorm_cuda.can_use_residual(x, sub_out, self.norm2.weight, s2):
+            x, h2 = rmsnorm_cuda.forward_residual(x, sub_out, self.norm2.weight, s2, self.norm2.eps, out_bf16=want_bf16)
+        else:
+            x = x + sub_out
+            h2 = self.norm2(x, scale_mod=s2, out_bf16=want_bf16)
         low_mem = (h2.device.type == "privateuseone") or (kernels._MX250_ATTN_DEVICE is not None and h2.device == kernels._MX250_ATTN_DEVICE)
         if swiglu_metal.can_use(h2, self.down_proj):
             x = x + swiglu_metal.forward(self.gate_proj(h2), self.up_proj(h2), self.down_proj.weight)
         elif low_mem:
             x = x + self.down_proj(F.silu(self.gate_proj(h2)) * self.up_proj(h2))
+        elif swiglu_cuda.can_use_mlp_bf16(h2, self.gate_proj, self.up_proj, self.down_proj):
+            x = x + swiglu_cuda.forward_mlp(h2, self.gate_proj.weight, self.up_proj.weight, self.down_proj.weight)
+        elif swiglu_cuda.can_use(h2, self.down_proj):
+            gu_w = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+            x = x + swiglu_cuda.forward_cat(F.linear(h2, gu_w), self.down_proj.weight)
         else:
             # Fused SwiGLU gate+up GEMM (1 matmul instead of 2)
             gu_w = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
@@ -918,7 +979,8 @@ def _v17_count_eff_blocks(cfg, n_eff):
 def _v17_initial_ckpt_plan(cfg, is_cpu, gpu_layers, n_phys, n_eff, head_on_gpu, engram_on_gpu,
                            bs, sl, u8, act_bytes, offload, budget_gb, deltanet_kernel=None,
                            *, is_mps=False, bf16_saved_acts=False,
-                           metal_gdn=False, lean_swiglu=False):
+                           metal_gdn=False, lean_swiglu=False,
+                           is_cuda=False, cuda_gdn=False, cuda_gdn_bf16=False, cuda_lean_swiglu=False):
     """Budget-aware DeltaNet-first selective activation checkpointing plan for CrowdV17.
 
     Returns ``(ckpt_blocks, use_loss_ckpt)`` where ``ckpt_blocks`` in ``[0, n_eff]`` is how
@@ -927,11 +989,9 @@ def _v17_initial_ckpt_plan(cfg, is_cpu, gpu_layers, n_phys, n_eff, head_on_gpu, 
     is used: it computes exact Main CE + Z-loss + MTP CE gradients in one pass per chunk (~0.5 GiB
     peak vs ~6.0 GiB unfused) and is faster than both unfused and recomputed chunked CE.
 
-    On MPS (``is_mps=True``), Attention and DeltaNet blocks are budgeted separately from M1 Max
-    measurements (removing the ~7 GiB unfused-logit reservation). On CUDA/ROCm, the existing
-    conservative block-count formula is preserved unchanged until verified on NVIDIA/AMD hardware,
-    so non-MPS plans get strictly lower peak VRAM (from the fused head and DeltaNet-first order)
-    with no risk of OOM regression.
+    On MPS (``is_mps=True``) and NVIDIA CUDA (``is_cuda=True``), Attention and DeltaNet blocks
+    are budgeted separately from hardware measurements (removing the ~7 GiB unfused-logit
+    reservation). On ROCm/XPU, the conservative block-count formula is preserved unchanged.
     """
     if is_cpu or int(gpu_layers) < n_phys or not head_on_gpu or engram_on_gpu:
         return n_eff, True
@@ -998,7 +1058,66 @@ def _v17_initial_ckpt_plan(cfg, is_cpu, gpu_layers, n_phys, n_eff, head_on_gpu, 
             ckpt_blocks = max(0, n_eff - (unckpt_attn + unckpt_dn))
             return ckpt_blocks, True
 
-        # Non-MPS (CUDA/ROCm/XPU): keep the existing conservative block-count formula intact while
+        if is_cuda:
+            attn_cd = int(act_bytes or 2)
+            n_dn, n_attn = _v17_count_eff_blocks(cfg, n_eff)
+            hybrid = n_dn > 0
+            fused_dn = (attn_cd == 2 and deltanet_kernel == "fla")
+            use_cuda_gdn = bool(cuda_gdn and hybrid and not fused_dn)
+            use_cuda_gdn_bf16 = bool(use_cuda_gdn and cuda_gdn_bf16 and attn_cd == 2)
+            use_cuda_swiglu = bool(cuda_lean_swiglu)
+
+            # Measured on RTX 5060 Ti 16 GB (Crowd-v1.7 661M, bs=2, sl=4096, bf16 autocast,
+            # AdamW8bit, attn_block_bytes=0.367 GiB):
+            # - Base + workspace at ckpt=28/28: 8.09 GiB reserved (v2 kernels + detached saved
+            #   custom-op outputs; 8.79 GiB in Round 1, 9.23 GiB pure-PyTorch baseline).
+            # - Uncheckpointed Attention block with swiglu_cuda v2 + qk_norm_rope_cuda v2 +
+            #   rmsnorm_cuda v2: 0.255 GiB/blk (0.69x -> budgeted at 0.85x = 0.312 GiB/blk;
+            #   without lean SwiGLU: 1.20x = 0.441 GiB/blk).
+            # - Uncheckpointed DeltaNet block:
+            #   * v3 BF16 Tensor-Core (sm_80+, halved saved acts): 0.538 GiB/blk (1.47x ->
+            #     budgeted at 1.80x = 0.661 GiB/blk; fits 0/28 on 24 GB and 10/28 on 16 GB Linux).
+            #   * v2 FP32 (sm_75 / FP32 mode): 0.75-0.85 GiB/blk (budgeted at 2.65x = 0.973 GiB).
+            #   * pure-PyTorch torch DeltaNet: ~1.17-1.60 GiB/blk (budgeted at 3.20x FP32).
+            attn_block_bytes = bs * sl * (10 * d + 2 * h_mlp) * attn_cd
+            swiglu_credit = 0.35 if use_cuda_swiglu else 0.0
+            per_attn_block = int((1.20 - swiglu_credit) * attn_block_bytes)
+            if fused_dn:
+                per_dn_block = int((2.00 - swiglu_credit) * attn_block_bytes)
+            elif use_cuda_gdn_bf16:
+                per_dn_block = int((2.15 - swiglu_credit) * attn_block_bytes)
+            elif use_cuda_gdn:
+                per_dn_block = int((3.00 - swiglu_credit) * attn_block_bytes)
+            else:
+                dn_block_bytes = bs * sl * (10 * d + 2 * h_mlp) * max(attn_cd, 4)
+                per_dn_block = int((3.20 - (0.25 if use_cuda_swiglu else 0.0)) * dn_block_bytes)
+
+            ce_chunk = min(bs * sl, max(32, int(cfg.get("chunkedCeTokens", 1024) or 1024)))
+            head_bytes = 2 * ce_chunk * vocab * attn_cd + vocab * d * attn_cd
+            base_bytes = (
+                total_core * (4 + 4 + opt_b)
+                + n_eff * bs * sl * d * 4  # residual stream stays fp32 in CrowdV17
+                + head_bytes
+                + int(config.ALLOCATOR_RESERVE_GB * GB)
+            )
+            spare = int(max(0.0, float(budget_gb)) * GB) - base_bytes
+            if not hybrid or fused_dn or use_cuda_gdn_bf16:
+                ws_bytes = int(1.8 * attn_block_bytes)
+            elif use_cuda_gdn:
+                ws_bytes = int(2.2 * attn_block_bytes)
+            else:
+                ws_bytes = int(4.0 * bs * sl * (10 * d + 2 * h_mlp) * max(attn_cd, 4))
+            spare -= ws_bytes
+            if spare <= 0:
+                return n_eff, True
+
+            unckpt_attn = min(n_attn, int(spare // max(1, per_attn_block)))
+            spare -= unckpt_attn * per_attn_block
+            unckpt_dn = min(n_dn, int(spare // max(1, per_dn_block))) if hybrid else 0
+            ckpt_blocks = max(0, n_eff - (unckpt_attn + unckpt_dn))
+            return ckpt_blocks, True
+
+        # Non-MPS / non-CUDA (ROCm/XPU): keep the existing conservative block-count formula intact while
         # enabling the single-pass fused head (use_loss_ckpt=True) and DeltaNet-first ordering.
         cd = int(act_bytes or 2)
         hybrid = bool(cfg.get("useDeltanet"))
@@ -1132,11 +1251,21 @@ class CrowdV17(nn.Module):
         if planned_dn == "auto":
             planned_dn = "fla" if (planned_act_bytes == 2 and _v17_fla_compatible_for_device(device)) else "torch"
         is_mps = (device is not None and device.type == "mps")
+        is_cuda = (device is not None and device.type == "cuda" and getattr(torch.version, "hip", None) is None)
         use_metal_gdn = (
             self.deltanet_kernel != "fla"
             and deltanet_metal.can_plan(cfg, sl, planned_act_bytes, is_mps=is_mps)
         )
         use_lean_swiglu = swiglu_metal.can_plan(cfg, planned_act_bytes, is_mps=is_mps)
+        use_cuda_gdn = (
+            self.deltanet_kernel != "fla"
+            and deltanet_cuda.can_plan(cfg, sl, planned_act_bytes, is_cuda=is_cuda, device=device)
+        )
+        use_cuda_gdn_bf16 = (
+            use_cuda_gdn
+            and deltanet_cuda.can_plan_bf16_tc(cfg, sl, planned_act_bytes, is_cuda=is_cuda, device=device)
+        )
+        use_cuda_swiglu = swiglu_cuda.can_plan(cfg, planned_act_bytes, is_cuda=is_cuda, device=device)
         self._allow_bf16_saved_acts = saved_act_compress.should_allow(
             device, planned_act_bytes, allow_bf16_saved_acts=allow_bf16_saved_acts,
         )
@@ -1150,6 +1279,10 @@ class CrowdV17(nn.Module):
             bf16_saved_acts=False,
             metal_gdn=use_metal_gdn,
             lean_swiglu=use_lean_swiglu,
+            is_cuda=is_cuda,
+            cuda_gdn=use_cuda_gdn,
+            cuda_gdn_bf16=use_cuda_gdn_bf16,
+            cuda_lean_swiglu=use_cuda_swiglu,
         )
         if self._allow_bf16_saved_acts and (saved_act_compress.env_mode() == "on" or fp32_ckpt > 0):
             bf16_ckpt, bf16_loss_ckpt = _v17_initial_ckpt_plan(
@@ -1162,6 +1295,10 @@ class CrowdV17(nn.Module):
                 bf16_saved_acts=True,
                 metal_gdn=use_metal_gdn,
                 lean_swiglu=use_lean_swiglu,
+                is_cuda=is_cuda,
+                cuda_gdn=use_cuda_gdn,
+                cuda_gdn_bf16=use_cuda_gdn_bf16,
+                cuda_lean_swiglu=use_cuda_swiglu,
             )
             if saved_act_compress.env_mode() == "on" or bf16_ckpt < fp32_ckpt:
                 self.bf16_saved_acts = True
@@ -1551,7 +1688,8 @@ class CrowdV17(nn.Module):
         # CrowdGPT passes (x=seq[:-1], y=seq[1:]) of length T; position i predicts y[:, i] (t+1),
         # so MTP at i in 0..T-2 pairs xe[:, :-1] with embed(x[:, 1:]) to predict y[:, 1:] (t+2).
         use_metal_head = vocab_head_metal.can_use(xe, w)
-        if use_metal_head or loss_ckpt:
+        use_cuda_head = (not use_metal_head) and vocab_head_cuda.can_use(xe, w)
+        if use_metal_head or use_cuda_head or loss_ckpt:
             if use_mtp:
                 h_mtp = xe[:, :-1, :]
                 next_tok_emb = self.embed_only(x[:, 1:], head_w=w).to(xe.dtype)
@@ -1560,7 +1698,12 @@ class CrowdV17(nn.Module):
             else:
                 mtp_hidden = None
                 mtp_targets = None
-            fused_fn = vocab_head_metal.fused_v17_head_loss if use_metal_head else _v17_fused_head_loss
+            if use_metal_head:
+                fused_fn = vocab_head_metal.fused_v17_head_loss
+            elif use_cuda_head:
+                fused_fn = vocab_head_cuda.fused_v17_head_loss
+            else:
+                fused_fn = _v17_fused_head_loss
             lo, self.last_next_token_ce = fused_fn(
                 xe, mtp_hidden, w, y_dev, mtp_targets,
                 z_weight=z_w, mtp_weight=(self.mtp_weight if use_mtp else 0.0), chunk_tokens=ce_chunk,
