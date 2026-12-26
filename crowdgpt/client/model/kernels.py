@@ -1292,10 +1292,10 @@ def _attn_chunked(q, k, v, cs=None):
     """
     if cs is None: cs = _rocm_chunk_cs()
     nh = q.size(1); k = _expand_kv_heads(k, nh); v = _expand_kv_heads(v, nh)
-    T = q.size(2); chunks = []
+    T = q.size(2); scale = 1.0 / math.sqrt(q.size(-1)); chunks = []
     for i in range(0, T, cs):
         e = min(i + cs, T)
-        aw = (q[:, :, i:e, :] @ k[:, :, :e, :].transpose(-2, -1)) * (1.0 / math.sqrt(config.HEAD_DIM))
+        aw = (q[:, :, i:e, :] @ k[:, :, :e, :].transpose(-2, -1)) * scale
         ri = torch.arange(i, e, device=q.device).unsqueeze(1); ci = torch.arange(e, device=q.device).unsqueeze(0)
         aw = aw.masked_fill(~(ci <= ri).unsqueeze(0).unsqueeze(0), float('-inf'))
         chunks.append(F.softmax(aw, dim=-1, dtype=torch.float32).to(q.dtype) @ v[:, :, :e, :])

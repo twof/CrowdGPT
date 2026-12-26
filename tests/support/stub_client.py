@@ -26,8 +26,21 @@ from support.client_files import REPO, copy_client, private_package  # noqa: F40
 _real_sleep = time.sleep
 
 
+class _StubModule(mock.MagicMock):
+    """MagicMock for shared stub modules that does not poison child attrs on delattr.
+
+    unittest.mock.patch.object(..., create=True) calls delattr() on exit when an
+    attribute was not in __dict__, which on plain MagicMock stores a _deleted
+    sentinel in _mock_children and breaks later tests in the same xdist worker.
+    """
+
+    def __delattr__(self, name):
+        super().__delattr__(name)
+        self._mock_children.pop(name, None)
+
+
 def _stub(name, **attrs):
-    m = mock.MagicMock(name=name)
+    m = _StubModule(name=name)
     m.__name__ = name
     m.__spec__ = None
     for k, v in attrs.items():

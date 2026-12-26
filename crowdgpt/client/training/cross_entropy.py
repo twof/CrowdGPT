@@ -22,7 +22,7 @@ def _chunk_ce(xs, w, ys, pos_step=64):
     for i in range(0, T, pos_step):
         logits = head_projection._head_linear(xs[:, i:i + pos_step].to(w.dtype), w)
         total = total + F.cross_entropy(
-            logits.reshape(-1, config.VOCAB_SIZE).float(),
+            logits.reshape(-1, logits.shape[-1]).float(),
             ys[:, i:i + pos_step].reshape(-1),
             reduction="sum",
         )

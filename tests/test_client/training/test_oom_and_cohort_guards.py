@@ -214,6 +214,11 @@ class PreDownloadAutocastGateTests(unittest.TestCase):
         self.assertEqual(step_calls[0], 2)
         release.assert_called_once()
 
+    def test_stub_torch_create_patch_does_not_poison_is_available(self):
+        with mock.patch.object(stub_client.torch.cuda, "is_available", return_value=False, create=True):
+            self.assertFalse(stub_client.torch.cuda.is_available())
+        self.assertTrue(callable(stub_client.torch.cuda.is_available))
+
 
 @unittest.skipUnless(_HAS_TORCH, "requires torch")
 class TorchOomReplayAnd8BitGuardTests(unittest.TestCase):
